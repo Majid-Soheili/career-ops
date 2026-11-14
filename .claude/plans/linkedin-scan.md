@@ -56,9 +56,11 @@ secondary, then adjacent), so targeting lives in one place:
   (`AI / LLM Engineer` → `AI Engineer`, `LLM Engineer`; `AI Platform / LLMOps` → `AI Platform Engineer`, `LLMOps`).
 - No "Senior" prefix (it would hide Lead / Staff / Principal titles; seniority is judged at evaluation).
 - Case-insensitive dedupe, minus `exclude_keywords`, then capped at `max_keywords` to limit page loads.
-- Current profile gives: AI Engineer, LLM Engineer, Applied ML Engineer, Data Scientist, ML Engineer,
-  ML Research Scientist, AI Platform Engineer, LLMOps, Machine Learning Engineer, Full-stack AI Engineer,
-  AI Automation Engineer (`Data Engineer` removed by `exclude_keywords`).
+- Current profile, after `exclude_keywords` and the cap of 8, searches: AI Engineer, LLM Engineer,
+  Data Scientist, ML Engineer, ML Research Scientist, AI Platform Engineer, LLMOps, Machine Learning Engineer.
+  Dropped by the cap: Full-stack AI Engineer, AI Automation Engineer.
+  Excluded: `Data Engineer` (too broad, mostly ETL) and `Applied ML Engineer` (LinkedIn matches words,
+  so `ML Engineer` already returns those jobs).
 
 **Default locations** come from `config/profile.yml` → `location` (country / city).
 
@@ -67,7 +69,7 @@ secondary, then adjacent), so targeting lives in one place:
 linkedin_search:
   enabled: true
   # keywords: [...]                 # optional: replaces the profile-derived list entirely
-  exclude_keywords: ["Data Engineer"] # too broad: mostly plain ETL roles
+  exclude_keywords: ["Data Engineer", "Applied ML Engineer"] # too broad / covered by "ML Engineer"
   max_keywords: 8                   # cap, in archetype order
   # locations: [{ name: "Germany" }, { name: "Frankfurt am Main", distance_km: 50 }]  # optional override
   first_run_days: 7
