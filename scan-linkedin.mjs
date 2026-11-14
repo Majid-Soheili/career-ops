@@ -215,28 +215,39 @@ async function ensureLoggedIn(page, { headless }) {
 
 // ── Search (port of mslinked/jobs.py) ───────────────────────────────
 
-const CARD_SELECTOR = 'li[data-occludable-job-id]';
+// New LinkedIn jobs UI (seen 2026-11-14): each result card is a
+// <div componentkey="job-card-component-ref-{jobId}"> holding <p> lines in this order:
+// title, company, location, (salary), then a footer such as "Posted 3 days ago" / "Promoted".
+const CARD_SELECTOR = '[componentkey^="job-card-component-ref-"]';
 
 // textContent, not innerText: cards scrolled out of view are hidden and have no innerText.
-const extractCards = (els) => els.map((li) => {
-  const clean = (el) => (el ? el.textContent.replace(/\s+/g, ' ').trim() : null) || null;
-  const text = (sel) => clean(li.querySelector(sel));
-  const link = li.querySelector('a.job-card-container__link, a[href*="/jobs/view/"]');
-  return {
-    job_id: li.getAttribute('data-occludable-job-id'),
-    // Prefer the visible title; the aria-label can carry extras like " with verification".
-    title: clean(link?.querySelector('strong')) || clean(link),
-    company: text('.artdeco-entity-lockup__subtitle'),
-    location: text('.job-card-container__metadata-wrapper li'),
-    posted_at: li.querySelector('time')?.getAttribute('datetime') || null,
-  };
-});
+const extractCards = (els) => {
+  const byId = new Map();
+  for (const el of els) {
+    const jobId = (el.getAttribute('componentkey') || '').replace('job-card-component-ref-', '');
+    if (!/^\d+$/.test(jobId) || byId.get(jobId)?.title) continue;
+    const clean = (n) => (n ? n.textContent.replace(/\s+/g, ' ').trim() : '');
+    const ps = [...el.querySelectorAll('p')];
+    // The visible title is the aria-hidden copy; the other copy adds " (Verified job)".
+    const titleP = el.querySelector('p span[aria-hidden="true"]')?.closest('p') || ps[0];
+    const i = ps.indexOf(titleP);
+    const titleSpan = titleP?.querySelector(':scope > span[aria-hidden="true"]');
+    byId.set(jobId, {
+      job_id: jobId,
+      title: clean(titleSpan) || clean(titleP),
+      company: i >= 0 ? clean(ps[i + 1]) : '',
+      location: i >= 0 ? clean(ps[i + 2]) : '',
+      posted_text: ps.map(clean).find((t) => /\bago\b/i.test(t)) || '',
+    });
+  }
+  return [...byId.values()];
+};
 
 async function totalResults(page) {
-  const subtitle = page.locator('.jobs-search-results-list__subtitle').first();
-  if (!(await subtitle.count())) return null;
-  const digits = (await subtitle.innerText()).replace(/[^\d]/g, '');
-  return digits ? Number(digits) : null;
+  const text = await page.locator('[componentkey="searchResultsHeaderComponent"]').first().textContent({ timeout: 3000 }).catch(() => '');
+  const m = String(text || '').match(/([\d.,]+)(\+?)\s+results?/i);
+  if (!m || m[2]) return null; // "99+ results" says nothing exact
+  return Number(m[1].replace(/[.,]/g, ''));
 }
 
 async function scrapeResultsPage(page) {
@@ -245,28 +256,27 @@ async function scrapeResultsPage(page) {
   } catch {
     return []; // no results, or the page did not load
   }
-  // The list fills in over a moment; wait until the card count stops growing.
+  // Cards load as the results list scrolls; scroll it until the count stops growing.
   let count = -1;
-  const started = Date.now();
-  let stableSince = started;
-  while (Date.now() - stableSince < 1500 && Date.now() - started < 10_000) {
-    const current = await page.locator(CARD_SELECTOR).count();
-    if (current !== count) { count = current; stableSince = Date.now(); }
-    await page.waitForTimeout(300);
-  }
-  // Cards render lazily, so scroll each into view before reading it.
-  for (const card of await page.locator(CARD_SELECTOR).all()) {
-    await card.scrollIntoViewIfNeeded().catch(() => {});
-    await page.waitForTimeout(80 + Math.random() * 120);
+  for (let round = 0; round < 15; round++) {
+    await page.evaluate((sel) => {
+      let box = document.querySelector(sel);
+      while (box && box.scrollHeight <= box.clientHeight + 5) box = box.parentElement;
+      (box || document.scrollingElement).scrollBy(0, 1200);
+    }, CARD_SELECTOR);
+    await page.waitForTimeout(500 + Math.random() * 400);
+    const current = await page.evaluate((sel) => new Set([...document.querySelectorAll(sel)].map((e) => e.getAttribute('componentkey'))).size, CARD_SELECTOR);
+    if (current === count && round >= 3) break;
+    count = current;
   }
   return page.locator(CARD_SELECTOR).evaluateAll(extractCards);
 }
 
-async function searchOne(page, { keyword, location, distanceKm, windowS, jobTypes, maxPages }) {
+async function searchOne(page, { keyword, location, geoId, distanceKm, windowS, jobTypes, maxPages }) {
   const found = new Map();
   let total = null;
   for (let p = 0; p < maxPages; p++) {
-    await page.goto(buildSearchUrl({ keyword, location, distanceKm, windowS, jobTypes, page: p }), { waitUntil: 'domcontentloaded' });
+    await page.goto(buildSearchUrl({ keyword, location, geoId, distanceKm, windowS, jobTypes, page: p }), { waitUntil: 'domcontentloaded' });
     await pause(2, 4);
     if (p === 0) total = await totalResults(page);
     const cards = await scrapeResultsPage(page);
@@ -321,6 +331,11 @@ async function readJobPage(page, url) {
   let loaded = true;
   try {
     await page.locator(ABOUT_JOB).first().waitFor({ timeout: 15_000 });
+    // The box renders empty and fills in about a second later; wait for real text.
+    await page.waitForFunction(
+      (sel) => (document.querySelector(sel)?.textContent || '').replace(/About the job/i, '').trim().length > 100,
+      ABOUT_JOB, { timeout: 15_000 },
+    );
   } catch {
     loaded = false;
   }
@@ -372,7 +387,7 @@ async function runCheck(rawUrl, { headless, record }) {
 
 function printPlan(cfg, windowS, lastRunAt) {
   console.log(`  Keywords (${cfg.keywords.length}, from ${cfg.keywordSource}): ${cfg.keywords.join(', ') || '(none)'}`);
-  console.log(`  Locations: ${cfg.locations.map((l) => l.name + (l.distanceKm != null ? ` (${l.distanceKm} km)` : '')).join(', ') || '(none)'}`);
+  console.log(`  Locations: ${cfg.locations.map((l) => l.name + (l.geoId ? ` [geoId ${l.geoId}]` : ' [NO geoId — will be skipped]') + (l.distanceKm != null ? ` (${l.distanceKm} km)` : '')).join(', ') || '(none)'}`);
   console.log(`  Searches: ${cfg.keywords.length * cfg.locations.length} (keyword × location), up to ${cfg.maxPages} page(s) each`);
   console.log(`  Window: jobs posted in the last ${(windowS / 3600).toFixed(1)} h${lastRunAt ? ` (last run ${lastRunAt})` : ' (first run)'}`);
   console.log(`  Job pages opened: at most ${cfg.maxDetails}; job types: ${cfg.jobTypes || 'any'}`);
@@ -403,10 +418,17 @@ async function runScan(cfg, portals, { headless, dryRun, days }) {
     await ensureLoggedIn(page, { headless });
 
     for (const loc of cfg.locations) {
+      if (!loc.geoId) {
+        // Without a geoId LinkedIn silently searches the account's own default location instead.
+        const msg = `no LinkedIn geoId for "${loc.name}" — add geo_id to linkedin_search.locations in portals.yml`;
+        console.log(`  SKIPPED location: ${msg}`);
+        errors.push({ keyword: '*', location: loc.name, error: msg });
+        continue;
+      }
       for (const keyword of cfg.keywords) {
         console.log(`  Searching "${keyword}" in ${loc.name}...`);
         try {
-          const cards = await searchOne(page, { keyword, location: loc.name, distanceKm: loc.distanceKm, windowS, jobTypes: cfg.jobTypes, maxPages: cfg.maxPages });
+          const cards = await searchOne(page, { keyword, location: loc.name, geoId: loc.geoId, distanceKm: loc.distanceKm, windowS, jobTypes: cfg.jobTypes, maxPages: cfg.maxPages });
           totalCards += cards.length;
           for (const card of cards) {
             const offer = cardToOffer(card);
@@ -493,7 +515,7 @@ async function runScan(cfg, portals, { headless, dryRun, days }) {
   }
   if (admitted.length) {
     console.log('\nNew offers:');
-    for (const o of admitted) console.log(`  + ${o.company} | ${o.title} | ${o.location || 'N/A'}${o.workplaceType ? ` (${o.workplaceType})` : ''}`);
+    for (const o of admitted) console.log(`  + ${o.company} | ${o.title} | ${o.location || 'N/A'}${o.workplaceType && !(o.location || '').includes(o.workplaceType) ? ` (${o.workplaceType})` : ''}`);
     console.log(dryRun ? '\n(dry run — nothing saved)' : '\nSaved to data/pipeline.md (JDs in jds/linkedin-*.md)');
   }
   console.log('\n→ Run /career-ops pipeline to evaluate new offers.');

@@ -61,11 +61,12 @@ test('keywords follow fit order, dedupe, exclude and cap', () => {
 
 test('locations: config wins, else profile country, else city', () => {
   assert.deepEqual(deriveLocations([{ name: 'Frankfurt am Main', distance_km: 50 }, 'Germany'], { country: 'X' }), [
-    { name: 'Frankfurt am Main', distanceKm: 50 },
-    { name: 'Germany', distanceKm: null },
+    { name: 'Frankfurt am Main', geoId: null, distanceKm: 50 },
+    { name: 'Germany', geoId: '101282230', distanceKm: null },
   ]);
-  assert.deepEqual(deriveLocations(undefined, { country: 'Germany', city: 'Frankfurt am Main' }), [{ name: 'Germany', distanceKm: null }]);
-  assert.deepEqual(deriveLocations([], { city: 'Leipzig' }), [{ name: 'Leipzig', distanceKm: 25 }]);
+  assert.deepEqual(deriveLocations([{ name: 'Frankfurt am Main', geo_id: 106772406 }]), [{ name: 'Frankfurt am Main', geoId: '106772406', distanceKm: null }]);
+  assert.deepEqual(deriveLocations(undefined, { country: 'Germany', city: 'Frankfurt am Main' }), [{ name: 'Germany', geoId: '101282230', distanceKm: null }]);
+  assert.deepEqual(deriveLocations([], { city: 'Leipzig' }), [{ name: 'Leipzig', geoId: null, distanceKm: 25 }]);
   assert.deepEqual(deriveLocations(null, {}), []);
 });
 
@@ -102,10 +103,11 @@ test('date window: forced days, first run, since last run + overlap', () => {
 });
 
 test('search URL carries every filter', () => {
-  const url = new URL(buildSearchUrl({ keyword: 'AI Engineer', location: 'Frankfurt am Main', distanceKm: 50, windowS: 3600, jobTypes: 'F', page: 2 }));
-  assert.equal(url.origin + url.pathname, 'https://www.linkedin.com/jobs/search/');
+  const url = new URL(buildSearchUrl({ keyword: 'AI Engineer', location: 'Frankfurt am Main', geoId: '106772406', distanceKm: 50, windowS: 3600, jobTypes: 'F', page: 2 }));
+  assert.equal(url.origin + url.pathname, 'https://www.linkedin.com/jobs/search-results/');
   assert.equal(url.searchParams.get('keywords'), 'AI Engineer');
-  assert.equal(url.searchParams.get('location'), 'Frankfurt am Main');
+  assert.equal(url.searchParams.get('geoId'), '106772406');
+  assert.equal(url.searchParams.has('location'), false);
   assert.equal(url.searchParams.get('distance'), '25');
   assert.equal(url.searchParams.get('f_TPR'), 'r3600');
   assert.equal(url.searchParams.get('sortBy'), 'DD');
@@ -115,6 +117,7 @@ test('search URL carries every filter', () => {
   assert.equal(first.searchParams.has('start'), false);
   assert.equal(first.searchParams.has('distance'), false);
   assert.equal(first.searchParams.has('f_JT'), false);
+  assert.equal(first.searchParams.get('location'), 'Germany'); // no geoId → text fallback
 });
 
 test('job ids from LinkedIn URLs', () => {
@@ -135,6 +138,10 @@ test('result card → posting', () => {
     postedAt: Date.parse('2026-11-12'),
     source: 'linkedin',
   });
+  const now = Date.parse('2026-11-14T00:00:00Z');
+  const fresh = cardToOffer({ job_id: '4465324803', title: 'AI Engineer (m/w/d) (Verified job)', company: 'CGI', location: 'Eschborn', posted_text: 'Posted 5 days ago5 days ago' }, now);
+  assert.equal(fresh.title, 'AI Engineer (m/w/d)');
+  assert.equal(fresh.postedAt, now - 5 * 86400e3);
   assert.equal(cardToOffer({ job_id: '123', title: '' }), null);
   assert.equal(cardToOffer({ job_id: null, title: 'x' }), null);
   assert.equal(cardToOffer({ job_id: '4012345678', title: 'x', posted_at: 'nope' }).postedAt, undefined);
