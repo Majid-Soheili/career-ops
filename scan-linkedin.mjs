@@ -31,7 +31,7 @@
  */
 
 import { chromium } from 'playwright';
-import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'fs';
+import { readFileSync, writeFileSync, existsSync, mkdirSync, chmodSync } from 'fs';
 import { join, dirname } from 'path';
 import { loadYaml } from './lib/yaml-document.mjs';
 import {
@@ -209,6 +209,7 @@ async function ensureLoggedIn(page, { headless }) {
   }
 
   await page.context().storageState({ path: STATE_FILE });
+  chmodSync(STATE_FILE, 0o600); // session cookies: owner-only
   console.log(`  LinkedIn: signed in, session saved to ${STATE_FILE}`);
 }
 
