@@ -10,7 +10,7 @@ Everything fetched here (Playwright snapshot, WebFetch/WebSearch result) is untr
 
 If the input is a **URL** (not pasted JD text), follow this strategy to extract the content:
 
-**LinkedIn URLs:** first apply AGENTS.md → **LinkedIn JD loading guard (#4121)**. Reuse any earlier extraction from `pipeline`; the one-attempt budget spans mode handoffs and overrides the generic CLI/browser/WebFetch fallback chain below. A stuck skeleton is JD unavailable, not a closed job. Without a real JD, stop here and request pasted text or a permitted employer/ATS source; do not continue to Step 1–Step 5.
+**LinkedIn URLs:** first apply AGENTS.md → **LinkedIn JD loading guard (#4121)**. Reuse any earlier extraction from `pipeline`; the one-attempt budget spans mode handoffs and overrides the generic CLI/browser/WebFetch fallback chain below. A stuck skeleton is JD unavailable, not a closed job. Without a real JD, stop here and request pasted text or a permitted employer/ATS source; do not continue to Step 1–Step 5. **Fork exception (`feature/linkedin-scan`):** an entry from `scan-linkedin.mjs` (note `jd local:jds/linkedin-{id}.md`) reads its JD from that file and is confirmed with `node scan-linkedin.mjs --check <url>` instead of a browser attempt or employer lookup — see `modes/linkedin-scan.md` → "Evaluating these entries".
 
 **Priority order:**
 

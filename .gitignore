@@ -310,3 +310,4 @@ data/interview-prep/
 .next/
 web/.next/
 web/out/
+!config/local-paths.txt

@@ -1,0 +1,6 @@
+# Fork-only files of branch feature/linkedin-scan (LinkedIn scan with a logged-in session).
+# update-system.mjs apply never writes these; the coverage guard stops reporting them.
+scan-linkedin.mjs
+lib/linkedin-search.mjs
+modes/linkedin-scan.md
+.claude/plans/

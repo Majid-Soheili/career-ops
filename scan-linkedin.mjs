@@ -470,7 +470,7 @@ async function runScan(cfg, portals, { headless, dryRun, days }) {
     await appendUnrecordedToScanHistory(skipped.location, date, 'skipped_location');
     await appendUnrecordedToScanHistory(skipped.age, date, 'skipped_age');
     await appendUnrecordedToScanHistory(skipped.seen, date, 'skipped_dup');
-    if (skipped.expired.length) await appendToScanHistory(skipped.expired, date, 'skipped_expired');
+    await appendUnrecordedToScanHistory(skipped.expired, date, 'skipped_expired');
     // Only a run that searched everything moves the window forward.
     if (errors.length === 0) writeLastRun(startedAt.toISOString());
   }
