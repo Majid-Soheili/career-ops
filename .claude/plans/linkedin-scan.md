@@ -118,41 +118,47 @@ StepStone (separate decision later), Gmail/applications features of msLinked, LL
 
 ### A. Setup
 - [x] A1. Create branch `feature/linkedin-scan` and commit this plan
-- [ ] A2. Add `LINKEDIN_USERNAME` / `LINKEDIN_PASSWORD` (empty) to `.env.example`; you fill them in your own `.env`
-- [ ] A3. Add the `linkedin_search` section to `portals.yml` (enabled, exclude_keywords, max_keywords 8, pages/details limits, job_types)
+- [x] A2. Add `LINKEDIN_USERNAME` / `LINKEDIN_PASSWORD` (empty) to `.env.example`; you fill them in your own `.env`
+- [x] A3. Add the `linkedin_search` section to `portals.yml` (enabled, exclude_keywords, max_keywords 8, pages/details limits, job_types)
 
 ### B. Pure logic (`lib/linkedin-search.mjs`, testable without a browser)
-- [ ] B1. Keyword derivation from `config/profile.yml` archetypes (split `/`, drop parentheticals, sibling role noun, no "Senior", dedupe, exclude, cap 8)
-- [ ] B2. Locations from `profile.yml` → `location`, with `portals.yml` override
-- [ ] B3. Search URL builder (keywords, location, km→mi distance, `f_TPR`, `sortBy=DD`, `f_JT`, `start`)
-- [ ] B4. Date window: first run `first_run_days`, then "since last successful run + 1 h" (`data/.linkedin/last-run.json`)
-- [ ] B5. Card → posting mapping (`title`, `company`, `location`, `url /jobs/view/<id>/`, `postedAt`) and JD text cleanup
-- [ ] B6. JD file writer `jds/linkedin-{jobId}.md` (with header: title, company, location, URL, fetched date)
+- [x] B1. Keyword derivation from `config/profile.yml` archetypes (split `/`, drop parentheticals, sibling role noun, no "Senior", dedupe, exclude, cap 8)
+- [x] B2. Locations from `profile.yml` → `location`, with `portals.yml` override
+- [x] B3. Search URL builder (keywords, location, km→mi distance, `f_TPR`, `sortBy=DD`, `f_JT`, `start`)
+- [x] B4. Date window: first run `first_run_days`, then "since last successful run + 1 h" (`data/.linkedin/last-run.json`)
+- [x] B5. Card → posting mapping (`title`, `company`, `location`, `url /jobs/view/<id>/`, `postedAt`) and JD text cleanup
+- [x] B6. JD file writer `jds/linkedin-{jobId}.md` (with header: title, company, location, URL, fetched date)
 
 ### C. Browser part (`scan-linkedin.mjs`)
-- [ ] C1. Session: launch Chromium (headed), load/save `data/.linkedin/state.json`, `li_at` check
-- [ ] C2. Login with `.env` credentials; on checkpoint wait up to 180 s for you; `--login` flag
-- [ ] C3. Search loop over keyword × location with paging and random pauses
-- [ ] C4. Skip already-seen jobs (scan-history / pipeline / tracker) **before** opening detail pages
-- [ ] C5. Detail page: read "About the job" JD + header (workplace type, posted ago, applicants), capped by `max_details`
-- [ ] C6. Admission: `createAdmissionGate` (seen / blacklist / title / location) + `buildPostingAgeFilter`
-- [ ] C7. Writes: `appendToPipeline` (with `local:jds/...` reference), `appendToScanHistory` / `appendUnrecordedToScanHistory` with source `linkedin`
-- [ ] C8. `--check <url>`: live check with the session + `classifyLiveness()`; record `skipped_expired` when closed
-- [ ] C9. Flags `--dry-run` (prints keyword × location list, writes nothing), `--days`, `--max-pages`, `--max-details`, `--headless`; summary output
-- [ ] C10. `package.json` script `scan:linkedin`
+- [x] C1. Session: launch Chromium (headed), load/save `data/.linkedin/state.json`, `li_at` check
+- [x] C2. Login with `.env` credentials; on checkpoint wait up to 180 s for you; `--login` flag
+- [x] C3. Search loop over keyword × location with paging and random pauses
+- [x] C4. Skip already-seen jobs (scan-history / pipeline / tracker) **before** opening detail pages
+- [x] C5. Detail page: read "About the job" JD + header (workplace type, posted ago, applicants), capped by `max_details`
+- [x] C6. Admission: `createAdmissionGate` (seen / blacklist / title / location) + `buildPostingAgeFilter`
+- [x] C7. Writes: `appendToPipeline` (with `local:jds/...` reference), `appendToScanHistory` / `appendUnrecordedToScanHistory` with source `linkedin`
+- [x] C8. `--check <url>`: live check with the session + `classifyLiveness()`; record `skipped_expired` when closed
+- [x] C9. Flags `--dry-run` (prints keyword × location list, writes nothing), `--days`, `--max-pages`, `--max-details`, `--headless`; summary output
+- [x] C10. `package.json` script `scan:linkedin`
 
 ### D. Mode, router and rules
-- [ ] D1. `modes/linkedin-scan.md` (run scan, report counts, offer `pipeline`)
-- [ ] D2. `.claude/skills/career-ops/SKILL.md`: argument-hint, mode table, discovery menu, context-loading list
-- [ ] D3. `AGENTS.md` aggregator section: LinkedIn jobs from `scan-linkedin.mjs` confirmed by `--check` instead of employer lookup
-- [ ] D4. Same exception in `modes/pipeline.md` / `modes/oferta.md`
-- [ ] D5. `AGENTS.md` script-table row for `scan-linkedin.mjs`
-- [ ] D6. (Optional) `modes/scan.md` note to also run the LinkedIn scan when enabled
+- [x] D1. `modes/linkedin-scan.md` (run scan, report counts, offer `pipeline`)
+- [x] D2. `.claude/skills/career-ops/SKILL.md`: argument-hint, mode table, discovery menu, context-loading list
+- [x] D3. `AGENTS.md` aggregator section: LinkedIn jobs from `scan-linkedin.mjs` confirmed by `--check` instead of employer lookup
+- [x] D4. Same exception in `modes/pipeline.md` / `modes/oferta.md`
+- [x] D5. `AGENTS.md` script-table row for `scan-linkedin.mjs`
+- [ ] D6. (Optional, skipped for now) `modes/scan.md` note to also run the LinkedIn scan when enabled
 
 ### E. Tests and verification
-- [ ] E1. `tests/scan-linkedin.test.mjs` for all of B + `--check` classification (fixtures, no live LinkedIn)
-- [ ] E2. `node test-all.mjs` passes
+- [x] E1. `tests/scan-linkedin.test.mjs` for all of B + `--check` classification (fixtures, no live LinkedIn)
+- [x] E2. `node test-all.mjs` passes (22,489 passed; only `audit-portals-exit` fails, caused by the local `.env` in the code folder, unrelated)
 - [ ] E3. Manual: `--login`, then `--dry-run --max-pages 1 --max-details 5`
 - [ ] E4. Manual: real run → pipeline lines + JD files + scan-history rows; second run adds 0 duplicates
 - [ ] E5. Manual: `--check` on a live and a closed job
 - [ ] E6. Manual: `/career-ops linkedin-scan` then `/career-ops pipeline` on one job; `node verify-pipeline.mjs` clean
+
+### Notes from implementation
+- Fork-only files are declared in `config/local-paths.txt` (tracked via `!config/local-paths.txt` in `.gitignore`), so `update-system.mjs apply` leaves them alone.
+- The router edit is in `.agents/skills/career-ops/SKILL.md` (`.claude/...` is a symlink); the four `*-directory/skills/career-ops/SKILL.md` copies were synced.
+- Locations default to the profile country only (`Germany`), so a run is 8 searches; set `linkedin_search.locations` to add Frankfurt with a radius.
+- `--plan` prints keywords × locations and the window without any LinkedIn request.
