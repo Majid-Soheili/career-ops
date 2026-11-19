@@ -316,7 +316,7 @@ All of them share one router, `.agents/skills/career-ops/SKILL.md`, and the same
 | Command | What it does |
 | --- | --- |
 | [`scan`](modes/scan.md) | Scan portals and discover new offers |
-| [`linkedin-scan`](modes/linkedin-scan.md) | Fork-only: search LinkedIn with your own logged-in session, screen the new jobs with Haiku and show a shortlist; asks before any evaluation |
+| [`linkedin-scan`](modes/linkedin-scan.md) | Fork-only: search LinkedIn with your own logged-in session, screen the new jobs with Haiku and show a shortlist; asks before any evaluation. All commands: [JOB_FUNNEL.md](JOB_FUNNEL.md) |
 | [`linkedin-eval`](modes/linkedin-eval.md) | Fork-only: full evaluation of jobs you pick from the job database (eligible ones only), one at a time |
 | [`discover`](modes/discover.md) | Resolve a list of company names to scannable ATS boards. Previews by default; adds them to `portals.yml` only with `--write` (zero-token) |
 | [`pipeline`](modes/pipeline.md) | Process pending URLs from the inbox (`data/pipeline.md`) |

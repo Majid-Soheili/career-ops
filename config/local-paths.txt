@@ -16,3 +16,4 @@ lib/screen-check.mjs
 lib/screen-call.mjs
 jobs-funnel.mjs
 modes/linkedin-eval.md
+JOB_FUNNEL.md
