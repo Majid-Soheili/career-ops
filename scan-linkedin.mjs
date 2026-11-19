@@ -72,7 +72,7 @@ import {
 } from './lib/linkedin-search.mjs';
 import {
   openJobsDb, jobsDbPath, getSource, setSourceLastRun, enabledKeywords, enabledLocations, DEFAULT_DEDUP_DAYS,
-  setCompanyFacts,
+  setCompanyFacts, findJobByUrl, setLive,
 } from './lib/jobs-db.mjs';
 import { runSourceScan } from './lib/jobs-scan.mjs';
 
@@ -376,6 +376,31 @@ async function readJobPage(page, url) {
 
 // ── --check <url> ────────────────────────────────────────────────────
 
+/**
+ * Live check of LinkedIn job URLs in one browser session (no model, one page
+ * each). Returns [{ url, result, code, reason }] in input order; a URL that is
+ * not a LinkedIn job comes back `uncertain`. Used by --check and by
+ * `jobs-db.mjs promote`.
+ */
+export async function checkLinkedinJobs(urls, { headless = true } = {}) {
+  const out = [];
+  const { browser, context, page } = await openBrowser({ headless });
+  try {
+    await ensureLoggedIn(page, { headless });
+    for (const [i, raw] of urls.entries()) {
+      const jobId = linkedinJobId(raw);
+      if (!jobId) { out.push({ url: raw, result: 'uncertain', code: 'not_linkedin', reason: 'not a LinkedIn job URL' }); continue; }
+      if (i > 0) await pause(2.5, 5);
+      const { verdict } = await readJobPage(page, jobUrl(jobId));
+      out.push({ url: raw, ...verdict });
+    }
+  } finally {
+    await context.close();
+    await browser.close();
+  }
+  return out;
+}
+
 async function runCheck(rawUrl, { headless, record }) {
   const jobId = linkedinJobId(rawUrl);
   if (!jobId) {
@@ -383,15 +408,16 @@ async function runCheck(rawUrl, { headless, record }) {
     process.exit(2);
   }
   const url = jobUrl(jobId);
-  const { browser, context, page } = await openBrowser({ headless });
-  let result;
+  const [checked] = await checkLinkedinJobs([url], { headless });
+  const result = { ...checked, url };
+  // Keep the job database current, so `promote` can reuse this check.
+  let db = null;
   try {
-    await ensureLoggedIn(page, { headless });
-    const { verdict } = await readJobPage(page, url);
-    result = { url, ...verdict };
-  } finally {
-    await context.close();
-    await browser.close();
+    db = await openJobsDb({ path: jobsDbPath(DATA_ROOT), dataRoot: DATA_ROOT });
+    const job = findJobByUrl(db, url);
+    if (job) setLive(db, job.id, result.result);
+  } catch { /* the database is optional for a one-off check */ } finally {
+    db?.close();
   }
   let recorded = 0;
   if (record && result.result === 'expired') {

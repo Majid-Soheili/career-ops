@@ -1,6 +1,6 @@
 # Plan: low-token job funnel (static → light LLM → concise eval), LinkedIn first
 
-Status: **steps 1, 2 and 4 implemented 2026-11-19** (see the task list); L1 code removed the same day; steps 3, 5, 6 not started. Branch: `feature/linkedin-scan`. Written 2026-11-18; storage switched to SQLite the same day.
+Status: **steps 1–4 implemented 2026-11-19** (see the task list); L1 code removed the same day; steps 5, 6 not started. Branch: `feature/linkedin-scan`. Written 2026-11-18; storage switched to SQLite the same day.
 **2026-11-19: L1 static prescore dropped and its code removed** — Haiku (L2) reads every content fact from the posting; ranking is computed in code from those facts (decisions 7, 15; open question 16).
 Step-by-step build list: `.claude/plans/linkedin-static-funnel-tasks.md`. Haiku prompt draft: `.claude/plans/linkedin-haiku-screen-prompt.md`.
 
@@ -296,7 +296,7 @@ Layered guards, each one cheap:
 | Pipeline                 | `data/pipeline.md` only receives jobs promoted to L3, so `/career-ops pipeline` never mass-evaluates scanned jobs                                                                                                                                                                                     | ❌ new                                           |
 | Funnel                   | Each script processes only rows whose `stage` is below its level; updates `stage` in a transaction after each job (resumable if interrupted)                                                                                                                                                          | ❌ new                                           |
 | Eval                     | Before L3: skip if `jobs.report` is set, or a tracker row / report already exists for the URL (`precheck-duplicate.mjs`, `merge-tracker` URL key)                                                                                                                                                     | partly                                           |
-| Liveness (evaluation)    | Reuse the scan's own `jobs.live` if `live_checked_at` < 48 h; only older rows run `--check`. Saves LinkedIn page loads and time, not tokens                                                                                                                                                           | ❌ new (rule change in `modes/linkedin-scan.md`) |
+| Liveness (evaluation)    | Reuse the scan's own `jobs.live` if `live_checked_at` < 48 h; only older rows run `--check`. Saves LinkedIn page loads and time, not tokens                                                                                                                                                           | ✅ done 2026-11-19, in `jobs-db.mjs promote` (not the agent) |
 | Liveness (apply)         | `apply` always runs a fresh `--check` (applying can be days later); no reuse                                                                                                                                                                                                                          | ❌ new (rule in `modes/linkedin-scan.md`)        |
 | Scan command             | `/career-ops linkedin-scan` runs `node jobs-funnel.mjs` (L0→L2), which prints only the **new** shortlist rows since the last run; the agent reads that summary, not files                                                                                                                                              | ❌ new                                           |
 
@@ -450,7 +450,7 @@ A schedule (if the user ever sets one) may only run command 1's static part
 1. `jobs.db` schema with `source` + `sources` table + simple dedup (company + title within the past month, any platform) + empty start (`last_run_at` seeded from `last-run.json`) + stage tracking + `keywords` / `locations` tables with `keywords seed` and the keyword CLI + scan stops writing `pipeline.md` (promotion only) (gives "no repeated work" immediately).
 2. Shortlist + `promote` + `keywords stats` (done). The L1 prescore built here was removed
    the same day (decision 7).
-3. 48 h liveness reuse rule for evaluation + fresh check for apply.
+3. Live check in `promote` (48 h reuse, closed → skipped, uncertain → held) + fresh check for apply. Done 2026-11-19.
 4. L2 Haiku screen through the `claude` command (5 jobs per call), code score, eval against a labelled set (done: 35/35 on German and agency).
 5. `jobs-funnel.mjs` + rewritten `linkedin-scan` mode (scan → screen → ask) + new
    `linkedin-eval` mode + concise L3 house rule.

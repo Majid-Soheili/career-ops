@@ -18,6 +18,7 @@ import { isMainModule } from './lib/is-main-module.mjs';
 import { loadYaml } from './lib/yaml-document.mjs';
 import {
   openJobsDb, jobsDbPath, jobStats, listJobs, getJob, getJd, promoteJob, unpromoteJob, skipJob,
+  liveCheckReusable, setLive, LIVE_REUSE_HOURS,
   addKeyword, listKeywords, findKeyword, setKeywordEnabled, removeKeyword,
   addLocation, listLocations, findLocation, setLocationEnabled, seedFromConfig,
   shortlistRows, latestScanStart, keywordStats,
@@ -34,6 +35,8 @@ Jobs
                                           ranked positions (not duplicate / skipped / evaluated);
                                           also rewrites data/jobs/shortlist.md
   promote <id> [<id>…]                    send to evaluation: write jds/ file + data/pipeline.md line
+                                          LinkedIn jobs get a live check first (reused if < 48 h);
+                                          closed → skipped; --no-check promotes unconfirmed
                                           (also undoes a duplicate or skip mark)
   skip <id> --reason "…"                  never screen or evaluate this job
   export --tsv [--source S]               all jobs as TSV on stdout
@@ -57,7 +60,7 @@ Database: data/jobs/jobs.db under the career-ops data root.`;
 // ── tiny arg parser: positionals + --flag value / --flag ──
 
 const VALUE_FLAGS = new Set(['--source', '--priority', '--note', '--reason', '--geo-id', '--distance-km', '--min-score', '--since']);
-const BOOL_FLAGS = new Set(['--json', '--tsv', '--new', '--help', '-h']);
+const BOOL_FLAGS = new Set(['--json', '--tsv', '--new', '--no-check', '--help', '-h']);
 
 export function parseArgs(argv) {
   const pos = [];
@@ -90,7 +93,7 @@ function jdFileFor(job) {
   return job.source === 'linkedin' ? jdRelativePath(job.source_job_id) : `jds/${job.source}-${job.source_job_id}.md`;
 }
 
-async function writePromotion(root, db, job) {
+async function writePromotion(root, db, job, { checkedAt = null } = {}) {
   const jd = getJd(db, job.id);
   const offer = {
     url: job.url,
@@ -109,10 +112,87 @@ async function writePromotion(root, db, job) {
     let body = formatJdFile(offer, jd.text, jd.fetched_at.slice(0, 10));
     if (job.source !== 'linkedin') body = body.replace('**Source:** LinkedIn (scan-linkedin.mjs, logged-in session)', `**Source:** ${job.source} (jobs.db #${job.id})`);
     writeFileSync(file, body);
-    offer.note = job.source === 'linkedin' ? pipelineNote(job.source_job_id) : `jd local:${rel}`;
+    offer.note = job.source === 'linkedin' ? pipelineNote(job.source_job_id, { checkedAt }) : `jd local:${rel}`;
   }
   const { appendToPipeline } = await import('./scan.mjs');
   await appendToPipeline([offer]);
+}
+
+/**
+ * Promote jobs, with the live check done here instead of by the evaluating
+ * agent (plan, phase 3). A LinkedIn job whose stored verdict is `active` and
+ * younger than LIVE_REUSE_HOURS is promoted without a page; the rest are
+ * checked in one browser session (no model). active → promoted with
+ * "LinkedIn live check {date}" in the pipeline note; expired → skipped and
+ * recorded in scan-history, not promoted; uncertain → not promoted (try again
+ * later, or --no-check). Returns the number of jobs not promoted.
+ *
+ * @param {object} opts
+ * @param {(urls: string[]) => Promise<{url, result, code?, reason?}[]>} [opts.checkLive]
+ * @param {(verdicts: object[]) => Promise<number>} [opts.recordExpired]
+ */
+export async function promoteJobs(db, root, ids, { noCheck = false, now = () => Date.now(), log = out, checkLive, recordExpired } = {}) {
+  let failed = 0;
+  const todo = [];
+  for (const id of ids) {
+    const job = getJob(db, id);
+    if (!job) { log(`#${id}: no such job`); failed++; continue; }
+    if (job.promoted_at) { log(`#${id}: already promoted (${job.promoted_at.slice(0, 10)}), nothing written`); continue; }
+    todo.push(job);
+  }
+
+  const checkedAt = new Map();
+  const toCheck = [];
+  for (const job of todo) {
+    if (job.source !== 'linkedin' || noCheck) continue;
+    if (liveCheckReusable(job, { now: now() })) checkedAt.set(job.id, job.live_checked_at);
+    else toCheck.push(job);
+  }
+  const blocked = new Set();
+  if (toCheck.length) {
+    log(`Live check: ${toCheck.length} job(s) on LinkedIn (no model; checks younger than ${LIVE_REUSE_HOURS} h are reused)…`);
+    if (!checkLive) checkLive = async (urls) => (await import('./scan-linkedin.mjs')).checkLinkedinJobs(urls);
+    let verdicts;
+    try {
+      verdicts = await checkLive(toCheck.map((j) => j.url));
+    } catch (err) {
+      verdicts = toCheck.map((j) => ({ url: j.url, result: 'uncertain', reason: err.message }));
+    }
+    const expired = [];
+    for (const [i, job] of toCheck.entries()) {
+      const v = verdicts[i] || { result: 'uncertain', reason: 'no answer' };
+      setLive(db, job.id, v.result, { now: now() });
+      if (v.result === 'active') { checkedAt.set(job.id, new Date(now()).toISOString()); continue; }
+      blocked.add(job.id);
+      failed++;
+      if (v.result === 'expired') {
+        skipJob(db, job.id, 'expired');
+        expired.push({ url: job.url, result: 'expired' });
+        log(`#${job.id}: closed on LinkedIn (${v.reason || v.code || 'expired'}) — skipped, not promoted`);
+      } else {
+        log(`#${job.id}: live check uncertain (${v.reason || v.code || 'unknown'}) — not promoted; try again later, or --no-check to promote it unconfirmed`);
+      }
+    }
+    if (expired.length) {
+      if (!recordExpired) recordExpired = async (v) => (await import('./check-liveness.mjs')).recordExpiredVerdicts(v);
+      try { await recordExpired(expired); } catch { /* scan-history is a convenience here */ }
+    }
+  }
+
+  for (const job of todo) {
+    if (blocked.has(job.id)) continue;
+    promoteJob(db, job.id, { now: now() });
+    try {
+      await writePromotion(root, db, job, { checkedAt: checkedAt.get(job.id) || null });
+      const live = checkedAt.has(job.id) ? `, live ${checkedAt.get(job.id).slice(0, 10)}` : job.source === 'linkedin' ? ', live check skipped' : '';
+      log(`#${job.id}: promoted — ${job.company} | ${job.title}${getJd(db, job.id) ? ` (JD in ${jdFileFor(job)})` : ' (no JD stored)'}${live}`);
+    } catch (err) {
+      unpromoteJob(db, job.id);
+      log(`#${job.id}: FAILED to write the pipeline line: ${err.message}`);
+      failed++;
+    }
+  }
+  return failed;
 }
 
 // ── commands ──
@@ -183,20 +263,7 @@ async function cmdJobs(cmd, pos, flags, { db, root }) {
     }
     case 'promote': {
       if (!pos.length) throw new UsageError('promote needs at least one job id');
-      let failed = 0;
-      for (const id of pos) {
-        const { job, alreadyPromoted } = promoteJob(db, id);
-        if (!job) { out(`#${id}: no such job`); failed++; continue; }
-        if (alreadyPromoted) { out(`#${id}: already promoted (${job.promoted_at.slice(0, 10)}), nothing written`); continue; }
-        try {
-          await writePromotion(root, db, job);
-          out(`#${id}: promoted — ${job.company} | ${job.title}${getJd(db, job.id) ? ` (JD in ${jdFileFor(job)})` : ' (no JD stored)'}`);
-        } catch (err) {
-          unpromoteJob(db, job.id);
-          out(`#${id}: FAILED to write the pipeline line: ${err.message}`);
-          failed++;
-        }
-      }
+      const failed = await promoteJobs(db, root, pos, { noCheck: !!flags['no-check'] });
       return failed ? 1 : 0;
     }
     case 'skip': {

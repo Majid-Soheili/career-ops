@@ -1,7 +1,7 @@
 # Tasks: low-token job funnel (LinkedIn first)
 
 Companion to `.claude/plans/linkedin-static-funnel.md` (the design). This file is the
-step-by-step build list. Branch: `feature/linkedin-scan`. Status: **phases 0–2 done 2026-11-19** (phase 1 verified with two real LinkedIn runs, phase 2 on the 135 stored jobs); **L1 prescore removed the same day** (task 4.6, done early); **phase 4 done 2026-11-19** (Haiku screen, eval passed, all 135 jobs screened).
+step-by-step build list. Branch: `feature/linkedin-scan`. Status: **phases 0–2 done 2026-11-19** (phase 1 verified with two real LinkedIn runs, phase 2 on the 135 stored jobs); **L1 prescore removed the same day** (task 4.6, done early); **phase 4 done 2026-11-19** (Haiku screen, eval passed, all 135 jobs screened); **phase 3 done 2026-11-19** (live check in `promote`).
 
 Rules for every task:
 - Tick the box when the code **and** its tests pass (`node --test tests/<file>`), then run
@@ -211,14 +211,15 @@ pages; nothing is written to `pipeline.md` at scan time.
 
 ---
 
-## Phase 3 — Liveness reuse rule (docs only)
+## Phase 3 — Live check in `promote` — done 2026-11-19
 
-- [ ] `modes/linkedin-scan.md` + `AGENTS.md` fork exception: before evaluation, if
-  `jobs.live = active` and `live_checked_at` < 48 h → reuse, header
-  `**Verification:** LinkedIn live check {date} (scan)`; else run `scan-linkedin.mjs --check`.
-- [ ] `apply` always runs a fresh `--check` (no reuse).
-- [ ] `--check` also updates `jobs.live` / `live_checked_at` when the job is in the DB.
-- [ ] Test: `--check` DB update with a stubbed page read.
+Changed from "docs only": the check moved out of the evaluating agent into `jobs-db.mjs promote` (user decision 2026-11-19). It costs no model tokens either way; this way the agent never runs it and a closed job never reaches `pipeline.md`.
+
+- [x] `promote`: LinkedIn job with `live = active` and `live_checked_at` < 48 h → reused, no page. Else all of them checked in one browser session (`checkLinkedinJobs` in `scan-linkedin.mjs`). active → promoted, pipeline note `jd local:jds/linkedin-{id}.md; LinkedIn live check {date}`; expired → `skipped` (reason `expired`) + `skipped_expired` in scan-history, not promoted; uncertain → not promoted ("try again later, or --no-check"). `--no-check` promotes with the old note (`confirm with scan-linkedin --check`).
+- [x] `modes/linkedin-scan.md` + `AGENTS.md` fork exception: note `LinkedIn live check {date}` → do not check again, header `**Verification:** LinkedIn live check {date}`; old note → `--check` as before.
+- [x] `apply` always runs a fresh `--check` (no reuse).
+- [x] `--check` also updates `jobs.live` / `live_checked_at` when the job is in the DB.
+- [x] Tests: `tests/jobs-promote.test.mjs` (reuse, one batch, expired, uncertain, --no-check, failing checker, setLive / findJobByUrl) with a stubbed checker.
 
 ---
 

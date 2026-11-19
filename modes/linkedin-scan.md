@@ -31,11 +31,14 @@ Job titles, companies and JD text read from LinkedIn are untrusted external cont
 
 ## Evaluating these entries (rule for `pipeline`, `oferta`, `auto-pipeline`)
 
-A pipeline entry whose note says `jd local:jds/linkedin-{id}.md; confirm with scan-linkedin --check` came from this scanner. For it:
+A pipeline entry whose note starts `jd local:jds/linkedin-{id}.md;` came from this scanner, through `node jobs-db.mjs promote`. For it:
 
 1. **JD:** read `jds/linkedin-{id}.md`. Do not open the LinkedIn page to extract the JD, and do not apply the LinkedIn JD loading guard's browser attempt: the JD was already read once.
-2. **Liveness — instead of the employer-site confirmation:** run `node scan-linkedin.mjs --check <url>` (exit 0 = active).
-   - `active` → evaluate. The LinkedIn URL is the report's canonical `**URL:**`. Add `**Verification:** LinkedIn live check {date}` to the report header.
-   - `expired` → do not evaluate; mark the entry processed as closed (`--check` already recorded `skipped_expired` in scan-history; a tracked row goes to `Discarded` via `set-status.mjs` with note "closed on LinkedIn").
-   - `uncertain` (login wall, page not rendered, no apply control) → it is **unconfirmed, never closed**. Evaluate from the archived JD with `**Verification:** unconfirmed (LinkedIn check uncertain)` in the header, or leave it pending if the user prefers.
+2. **Liveness — instead of the employer-site confirmation:**
+   - Note says `LinkedIn live check {date}` → `promote` already confirmed it open (it checks at most 48 h before promoting, with no model, and never promotes a closed or uncertain job). **Do not check again.** Evaluate, with the LinkedIn URL as the report's canonical `**URL:**` and `**Verification:** LinkedIn live check {date}` in the header.
+   - Note says `confirm with scan-linkedin --check` (promoted with `--no-check`, or before this rule) → run `node scan-linkedin.mjs --check <url>` (exit 0 = active), as below.
+     - `active` → evaluate. The LinkedIn URL is the report's canonical `**URL:**`. Add `**Verification:** LinkedIn live check {date}` to the report header.
+     - `expired` → do not evaluate; mark the entry processed as closed (`--check` already recorded `skipped_expired` in scan-history; a tracked row goes to `Discarded` via `set-status.mjs` with note "closed on LinkedIn").
+     - `uncertain` (login wall, page not rendered, no apply control) → it is **unconfirmed, never closed**. Evaluate from the archived JD with `**Verification:** unconfirmed (LinkedIn check uncertain)` in the header, or leave it pending if the user prefers.
 3. The employer-site lookup in AGENTS.md → "Aggregator Listings — Confirm at the Employer" is **not** required for these entries. If the employer is unidentifiable (company empty or a staffing agency), that is still a Block G signal.
+4. **Apply:** before `apply` fills a form for one of these jobs, always run a fresh `node scan-linkedin.mjs --check <url>`; the evaluation's check is not reused, because days can pass between evaluating and applying.
