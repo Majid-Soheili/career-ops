@@ -518,8 +518,8 @@ async function runScan(cfg, portals, { headless, dryRun, days }) {
       for (const o of r.inserted) console.log(`  + #${o.id ?? '-'} ${o.company} | ${o.title} | ${o.location || 'N/A'}${o.workplace && !(o.location || '').includes(o.workplace) ? ` (${o.workplace})` : ''}`);
     }
     console.log(dryRun ? '\n(dry run — nothing saved)' : '\nSaved to data/jobs/jobs.db (nothing written to data/pipeline.md).');
-    console.log('→ `node jobs-prescore.mjs` scores the new jobs (zero tokens) and writes data/jobs/shortlist.md;');
-    console.log('  `node jobs-db.mjs show <id>` to read one; `node jobs-db.mjs promote <id>` sends it to evaluation.');
+    console.log('→ `node jobs-db.mjs shortlist` lists them; `node jobs-db.mjs show <id>` to read one;');
+    console.log('  `node jobs-db.mjs promote <id>` sends it to evaluation.');
   } finally {
     db.close();
   }

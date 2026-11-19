@@ -42,7 +42,7 @@ Keywords (searched by every scanner; --source limits one to a platform)
   keywords list [--source S]
   keywords add "<text>" [--source S] [--priority N] [--note "…"]
   keywords enable|disable|remove <id|text>
-  keywords stats [--since 30d]            per keyword: searches, new jobs, duplicates, scores, flags
+  keywords stats [--since 30d]            per keyword: searches, new jobs, duplicates, screen flags
   keywords seed                           copy today's keywords + locations from portals.yml / profile (once)
   keywords import <file>                  one keyword per line (# comments ok)
   keywords export                         enabled keywords, one per line
@@ -167,16 +167,15 @@ async function cmdJobs(cmd, pos, flags, { db, root }) {
       if (flags.json) {
         out(JSON.stringify(rows.map((r, i) => ({
           n: i + 1, id: r.id, source: r.source, company: r.company, title: r.title, location: r.location, url: r.url,
-          l1: r.l1_score, flags: r.l1_flags, coverage: r.l1_details?.skills?.coverage ?? null,
-          l2: r.l2_fit, verdict: r.l2_verdict, reason: r.l2_reason || r.l1_reason, stage: r.stage, new: !!(newSince && r.first_seen >= newSince),
+          score: r.screen_score, flags: r.screen_flags, reason: r.screen_reason, stage: r.stage, new: !!(newSince && r.first_seen >= newSince),
         })), null, 2));
         return 0;
       }
       if (!rows.length) out('No positions match.');
       rows.forEach((r, i) => {
         const isNew = newSince && r.first_seen >= newSince ? ' 🆕' : '';
-        const f = (r.l1_flags || []).length ? `  [${r.l1_flags.join(', ')}]` : '';
-        out(`${String(i + 1).padStart(3)}. #${r.id}${isNew}  L1 ${r.l1_score ?? '—'}${r.l2_fit != null ? `  L2 ${r.l2_fit} ${r.l2_verdict}` : ''}  ${r.company} | ${r.title}${f}`);
+        const f = (r.screen_flags || []).length ? `  [${r.screen_flags.join(', ')}]` : '';
+        out(`${String(i + 1).padStart(3)}. #${r.id}${isNew}  ${r.screen_score ?? '—'}  ${r.company} | ${r.title}${f}`);
       });
       out(`\n${rows.length} position(s). Table: ${path.replace(root + '/', '')}`);
       return 0;
@@ -266,9 +265,9 @@ async function cmdKeywords(sub, pos, flags, { db }) {
       }
       const rows = keywordStats(db, { sinceIso });
       if (flags.json) { out(JSON.stringify(rows, null, 2)); return 0; }
-      out('  id  on   searches  cards  new  dup  filtered | jobs  avg L1  DE-req  agency  L2-eval  keyword');
+      out('  id  on   searches  cards  new  dup  filtered | jobs  screened  DE-req  agency  keyword');
       for (const k of rows) {
-        out(`${String(k.id).padStart(4)}  ${k.enabled ? 'on ' : 'off'}  ${String(k.searches).padStart(8)}  ${String(k.cards).padStart(5)}  ${String(k.newJobs).padStart(3)}  ${String(k.duplicates).padStart(3)}  ${String(k.filtered).padStart(8)} | ${String(k.jobs).padStart(4)}  ${String(k.avgScore ?? '—').padStart(6)}  ${String(k.germanRequired).padStart(6)}  ${String(k.agency).padStart(6)}  ${String(k.haikuEvaluate).padStart(7)}  ${k.keyword}`);
+        out(`${String(k.id).padStart(4)}  ${k.enabled ? 'on ' : 'off'}  ${String(k.searches).padStart(8)}  ${String(k.cards).padStart(5)}  ${String(k.newJobs).padStart(3)}  ${String(k.duplicates).padStart(3)}  ${String(k.filtered).padStart(8)} | ${String(k.jobs).padStart(4)}  ${String(k.screened).padStart(8)}  ${String(k.germanRequired).padStart(6)}  ${String(k.agency).padStart(6)}  ${k.keyword}`);
       }
       out('\nnew = jobs this keyword found first; jobs = all jobs it found (also ones another keyword found first).');
       return 0;

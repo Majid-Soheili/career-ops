@@ -11,7 +11,9 @@ import {
   findKnown, findDuplicate, insertJob, touchJob, promoteJob, skipJob, getJob, getJd,
   addKeyword, listKeywords, findKeyword, setKeywordEnabled, removeKeyword, enabledKeywords,
   addLocation, enabledLocations, seedFromConfig, startRun, recordKeywordRun, linkJobKeyword, jobStats,
+  recordScreen, shortlistRows, keywordStats,
 } from '../lib/jobs-db.mjs';
+import { renderShortlist } from '../lib/shortlist.mjs';
 
 const DAY = 86400e3;
 const T0 = Date.parse('2026-11-19T10:00:00Z');
@@ -50,6 +52,18 @@ test('schema: created once, migration idempotent, linkedin source present', asyn
   assert.equal(again.prepare('SELECT COUNT(*) AS n FROM sources').get().n, 1);
   again.close();
   rmSync(root, { recursive: true, force: true });
+});
+
+test('migration v2: jobs left at the dropped `prescored` stage go back to `new`, their screens stay', async () => {
+  const db = await memDb();
+  const id = insertJob(db, job({ sourceJobId: 77 }), { now: T0 });
+  db.exec(`UPDATE jobs SET stage = 'prescored' WHERE id = ${id}`);
+  db.prepare(`INSERT INTO screens (job_id, level, score, flags, created_at) VALUES (?, 'prescore', 4.2, '[]', 'x')`).run(id);
+  db.exec('PRAGMA user_version = 1');
+  migrate(db);
+  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 2);
+  assert.equal(getJob(db, id).stage, 'new');
+  assert.equal(db.prepare(`SELECT COUNT(*) AS n FROM screens WHERE level = 'prescore'`).get().n, 1);
 });
 
 test('empty start: no jobs; LinkedIn window seeded from last-run.json', async () => {
@@ -193,4 +207,48 @@ test('seed: copies config once; second run adds nothing', async () => {
   assert.deepEqual(enabledKeywords(db, 'linkedin').map((k) => k.keyword), cfg.keywords);
   assert.equal(enabledKeywords(db, 'linkedin')[0].origin, 'seed:profile');
   assert.equal(enabledLocations(db, 'linkedin')[0].geo_id, '101282230');
+});
+
+// ── shortlist + keyword stats (over Haiku screens) ───────────────────
+
+test('shortlist: screened best first, unscreened after, duplicates left out, 🆕 for the latest scan', async () => {
+  const db = await memDb();
+  const a = insertJob(db, job({ sourceJobId: 1, company: 'Acme' }), { now: T0 });
+  const b = insertJob(db, job({ sourceJobId: 2, company: 'Beta', title: 'KI Engineer' }), { now: T0 });
+  const c = insertJob(db, job({ sourceJobId: 3, company: 'Acme', stage: 'duplicate', dupOf: a }), { now: T0 });
+  const d = insertJob(db, job({ sourceJobId: 4, company: 'Gamma', title: 'ML Engineer' }), { now: T0 });
+  recordScreen(db, b, { level: 'haiku', score: 4, flags: ['german-required'], reason: 'r' }, { fromStage: 'new', nextStage: 'screened', now: T0 });
+  recordScreen(db, a, { level: 'haiku', score: 2, flags: [], reason: 'r' }, { fromStage: 'new', nextStage: 'screened', now: T0 });
+  const rows = shortlistRows(db);
+  assert.deepEqual(rows.map((r) => r.id), [b, a, d]);
+  assert.ok(!rows.some((r) => r.id === c));
+  assert.deepEqual(rows[0].screen_flags, ['german-required']);
+  assert.equal(shortlistRows(db, { minScore: 3 }).length, 1);
+  const md = renderShortlist(rows, { newSince: '2026-11-19T00:00:00Z' });
+  assert.match(md, new RegExp(`\\| 1 \\| ${b} 🆕 \\| Beta \\|`));
+  assert.match(md, /DE req/);
+  assert.match(md, /not screened yet/);
+  assert.doesNotMatch(renderShortlist(rows, { newSince: '2027-01-01' }), /\| \d+ 🆕 \|/);
+});
+
+test('keyword stats join searches, found jobs and their Haiku flags', async () => {
+  const db = await memDb();
+  const a = insertJob(db, job({ sourceJobId: 11 }), { now: T0 });
+  const b = insertJob(db, job({ sourceJobId: 12, company: 'Beta' }), { now: T0 });
+  const c = insertJob(db, job({ sourceJobId: 13, stage: 'duplicate', dupOf: a }), { now: T0 });
+  const { id: kw } = addKeyword(db, { keyword: 'AI Engineer' });
+  const { id: kw2 } = addKeyword(db, { keyword: 'Unused' });
+  const { id: loc } = addLocation(db, { name: 'Germany' });
+  const run = startRun(db, { source: 'linkedin' });
+  recordKeywordRun(db, { runId: run, keywordId: kw, locationId: loc, cards: 25, newJobs: 2, duplicates: 1 });
+  for (const id of [a, b, c]) linkJobKeyword(db, id, kw);
+  recordScreen(db, b, { level: 'haiku', flags: ['german-required', 'agency'] }, { fromStage: 'new', nextStage: 'screened', now: T0 });
+  const [k, unused] = keywordStats(db);
+  assert.equal(k.cards, 25);
+  assert.equal(k.jobs, 2, 'the duplicate is not counted');
+  assert.equal(k.screened, 1);
+  assert.equal(k.germanRequired, 1);
+  assert.equal(k.agency, 1);
+  assert.equal(unused.id, kw2);
+  assert.equal(unused.searches, 0);
 });
