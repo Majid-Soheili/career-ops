@@ -20,7 +20,9 @@ import {
   openJobsDb, jobsDbPath, jobStats, listJobs, getJob, getJd, promoteJob, unpromoteJob, skipJob,
   addKeyword, listKeywords, findKeyword, setKeywordEnabled, removeKeyword,
   addLocation, listLocations, findLocation, setLocationEnabled, seedFromConfig,
+  shortlistRows, latestScanStart, keywordStats,
 } from './lib/jobs-db.mjs';
+import { writeShortlist } from './lib/shortlist.mjs';
 import { jdRelativePath, formatJdFile, pipelineNote } from './lib/linkedin-search.mjs';
 
 const USAGE = `Usage: node jobs-db.mjs <command> [options]
@@ -28,6 +30,9 @@ const USAGE = `Usage: node jobs-db.mjs <command> [options]
 Jobs
   stats [--source S]                      counts per source and stage
   show <id> [--json]                      one job: row, JD start, screens
+  shortlist [--min-score N] [--new] [--source S] [--json]
+                                          ranked positions (not duplicate / skipped / evaluated);
+                                          also rewrites data/jobs/shortlist.md
   promote <id> [<id>…]                    send to evaluation: write jds/ file + data/pipeline.md line
                                           (also undoes a duplicate or skip mark)
   skip <id> --reason "…"                  never screen or evaluate this job
@@ -37,6 +42,7 @@ Keywords (searched by every scanner; --source limits one to a platform)
   keywords list [--source S]
   keywords add "<text>" [--source S] [--priority N] [--note "…"]
   keywords enable|disable|remove <id|text>
+  keywords stats [--since 30d]            per keyword: searches, new jobs, duplicates, scores, flags
   keywords seed                           copy today's keywords + locations from portals.yml / profile (once)
   keywords import <file>                  one keyword per line (# comments ok)
   keywords export                         enabled keywords, one per line
@@ -50,8 +56,8 @@ Database: data/jobs/jobs.db under the career-ops data root.`;
 
 // ── tiny arg parser: positionals + --flag value / --flag ──
 
-const VALUE_FLAGS = new Set(['--source', '--priority', '--note', '--reason', '--geo-id', '--distance-km']);
-const BOOL_FLAGS = new Set(['--json', '--tsv', '--help', '-h']);
+const VALUE_FLAGS = new Set(['--source', '--priority', '--note', '--reason', '--geo-id', '--distance-km', '--min-score', '--since']);
+const BOOL_FLAGS = new Set(['--json', '--tsv', '--new', '--help', '-h']);
 
 export function parseArgs(argv) {
   const pos = [];
@@ -151,6 +157,30 @@ async function cmdJobs(cmd, pos, flags, { db, root }) {
       out(jd ? `\n${jd.text.slice(0, 600)}${jd.text.length > 600 ? '\n…' : ''}` : '\n(no JD stored)');
       return 0;
     }
+    case 'shortlist': {
+      const minScore = flags['min-score'] != null ? Number(flags['min-score']) : null;
+      if (minScore != null && !Number.isFinite(minScore)) throw new UsageError('--min-score must be a number');
+      const source = flags.source || null;
+      const newSince = latestScanStart(db, { source });
+      const { path } = writeShortlist(db, root, { source });
+      const rows = shortlistRows(db, { source, minScore, onlyNewSince: flags.new ? (newSince || '9999') : null });
+      if (flags.json) {
+        out(JSON.stringify(rows.map((r, i) => ({
+          n: i + 1, id: r.id, source: r.source, company: r.company, title: r.title, location: r.location, url: r.url,
+          l1: r.l1_score, flags: r.l1_flags, coverage: r.l1_details?.skills?.coverage ?? null,
+          l2: r.l2_fit, verdict: r.l2_verdict, reason: r.l2_reason || r.l1_reason, stage: r.stage, new: !!(newSince && r.first_seen >= newSince),
+        })), null, 2));
+        return 0;
+      }
+      if (!rows.length) out('No positions match.');
+      rows.forEach((r, i) => {
+        const isNew = newSince && r.first_seen >= newSince ? ' 🆕' : '';
+        const f = (r.l1_flags || []).length ? `  [${r.l1_flags.join(', ')}]` : '';
+        out(`${String(i + 1).padStart(3)}. #${r.id}${isNew}  L1 ${r.l1_score ?? '—'}${r.l2_fit != null ? `  L2 ${r.l2_fit} ${r.l2_verdict}` : ''}  ${r.company} | ${r.title}${f}`);
+      });
+      out(`\n${rows.length} position(s). Table: ${path.replace(root + '/', '')}`);
+      return 0;
+    }
     case 'promote': {
       if (!pos.length) throw new UsageError('promote needs at least one job id');
       let failed = 0;
@@ -226,6 +256,22 @@ async function cmdKeywords(sub, pos, flags, { db }) {
       const r = removeKeyword(db, k.id);
       out(r.removed ? `removed keyword #${k.id} "${k.keyword}"` : `kept keyword #${k.id}: ${r.reason}`);
       return r.removed ? 0 : 1;
+    }
+    case 'stats': {
+      let sinceIso = null;
+      if (flags.since) {
+        const m = String(flags.since).match(/^(\d+)d$/);
+        if (!m) throw new UsageError('--since takes days, e.g. 30d');
+        sinceIso = new Date(Date.now() - Number(m[1]) * 86400e3).toISOString();
+      }
+      const rows = keywordStats(db, { sinceIso });
+      if (flags.json) { out(JSON.stringify(rows, null, 2)); return 0; }
+      out('  id  on   searches  cards  new  dup  filtered | jobs  avg L1  DE-req  agency  L2-eval  keyword');
+      for (const k of rows) {
+        out(`${String(k.id).padStart(4)}  ${k.enabled ? 'on ' : 'off'}  ${String(k.searches).padStart(8)}  ${String(k.cards).padStart(5)}  ${String(k.newJobs).padStart(3)}  ${String(k.duplicates).padStart(3)}  ${String(k.filtered).padStart(8)} | ${String(k.jobs).padStart(4)}  ${String(k.avgScore ?? '—').padStart(6)}  ${String(k.germanRequired).padStart(6)}  ${String(k.agency).padStart(6)}  ${String(k.haikuEvaluate).padStart(7)}  ${k.keyword}`);
+      }
+      out('\nnew = jobs this keyword found first; jobs = all jobs it found (also ones another keyword found first).');
+      return 0;
     }
     case 'seed': {
       const { PORTALS_PATH } = await import('./scan.mjs');
@@ -320,8 +366,8 @@ export async function main(argv = process.argv.slice(2)) {
 }
 
 if (isMainModule(import.meta.url)) {
-  main().then((code) => process.exit(code ?? 0), (err) => {
+  main().then((code) => { process.exitCode = code ?? 0; }, (err) => {
     console.error('Fatal:', err.message);
-    process.exit(1);
+    process.exitCode = 1;
   });
 }

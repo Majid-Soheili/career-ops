@@ -91,3 +91,30 @@ test('promote writes the JD file and one pipeline line, once; stats / show / exp
   assert.match(tsv[2], /\tskipped\t/);
   assert.equal(cli(root, 'promote', '999').code, 1);
 });
+
+test('shortlist and keywords stats from the command line; jobs-prescore fills them', async () => {
+  const root = tempRoot();
+  writeFileSync(join(root, 'cv.md'), '# Me\n\n## Skills\n\nPython, RAG, LLMs\n');
+  const db = await openJobsDb({ path: jobsDbPath(root), dataRoot: root });
+  insertJob(db, {
+    source: 'linkedin', sourceJobId: '4400000001', url: 'https://www.linkedin.com/jobs/view/4400000001/',
+    company: 'Acme', title: 'AI Engineer', stage: 'new',
+    jdText: 'You will build RAG systems in Python with LLMs. We are a team that ships, and you will own the platform with us.',
+  });
+  db.close();
+  const env = { ...process.env, CAREER_OPS_ROOT: root };
+  delete env.CAREER_OPS_JOBS_DB;
+  const pre = spawnSync(process.execPath, [join(ROOT, 'jobs-prescore.mjs')], { cwd: root, env, encoding: 'utf-8' });
+  assert.equal(pre.status, 0, pre.stderr);
+  assert.match(pre.stdout, /Jobs scored: 1/);
+  assert.ok(existsSync(join(root, 'data', 'jobs', 'shortlist.md')));
+  const list = cli(root, 'shortlist', '--json');
+  assert.equal(list.code, 0, list.err);
+  const rows = JSON.parse(list.out);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].n, 1);
+  assert.ok(rows[0].l1 >= 4);
+  assert.equal(cli(root, 'shortlist', '--min-score', 'x').code, 2);
+  assert.equal(cli(root, 'keywords', 'stats').code, 0);
+  assert.equal(cli(root, 'keywords', 'stats', '--since', 'week').code, 2);
+});
