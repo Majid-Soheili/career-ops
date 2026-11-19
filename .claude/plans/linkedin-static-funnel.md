@@ -1,6 +1,6 @@
 # Plan: low-token job funnel (static → light LLM → concise eval), LinkedIn first
 
-Status: **steps 1–2 implemented 2026-11-19** (see the task list); L1 code removed the same day; steps 3–6 not started. Branch: `feature/linkedin-scan`. Written 2026-11-18; storage switched to SQLite the same day.
+Status: **steps 1, 2 and 4 implemented 2026-11-19** (see the task list); L1 code removed the same day; steps 3, 5, 6 not started. Branch: `feature/linkedin-scan`. Written 2026-11-18; storage switched to SQLite the same day.
 **2026-11-19: L1 static prescore dropped and its code removed** — Haiku (L2) reads every content fact from the posting; ranking is computed in code from those facts (decisions 7, 15; open question 16).
 Step-by-step build list: `.claude/plans/linkedin-static-funnel-tasks.md`. Haiku prompt draft: `.claude/plans/linkedin-haiku-screen-prompt.md`.
 
@@ -333,12 +333,13 @@ current Claude model; fully adequate for language detection and requirement extr
 | + `--safe-mode` + `--system-prompt` (replaces Claude Code's own prompt) | 1,005 |
 
 With all three, fixed cost is small; the JD text itself dominates. 100 jobs in 20 calls of 5 ≈ 200–230K tokens.
+Measured on the real run (2026-11-19): 135 jobs, 27 calls, ~2,600 tokens per job (in + out), 0 failed checks.
 `--bare` not usable: needs an API key.
 
 ### Call design (decided: Claude Code CLI on the user's subscription, no API key, no new dependency)
 Full prompt, schema and checks: `linkedin-haiku-screen-prompt.md`.
 - **5 jobs per call.** Each job wrapped in `===== JOB id=<jobs.id> =====` … `===== END JOB id=<jobs.id> =====`.
-- Flags: `--model haiku --effort low --system-prompt <short instructions> --json-schema <schema> --tools "" --disallowedTools "*" --safe-mode --output-format json`; temp-dir `cwd`.
+- Flags: `--model haiku --effort low --system-prompt <short instructions> --json-schema <schema> --tools "" --safe-mode --output-format json`; temp-dir `cwd`. **Not `--disallowedTools "*"`** (found when building, 2026-11-19): `--json-schema` answers through a built-in `StructuredOutput` tool, which the blanket deny also blocks; `--tools ""` removes every real tool and keeps it. The answer is the result's `structured_output`.
 - `--safe-mode` rejected → retry once without it.
 - **No brief / CV sent** (decision 15): Haiku only extracts facts from the posting.
 - Per job out (9 fields): `id`, `jd_language`, `german_required` (bool), `german_nice` (bool), `german_evidence` (verbatim quote), `agency`, `agency_evidence`, `seniority`, `must_have_skills`.
@@ -442,7 +443,7 @@ A schedule (if the user ever sets one) may only run command 1's static part
 2. Shortlist + `promote` + `keywords stats` (done). The L1 prescore built here was removed
    the same day (decision 7).
 3. 48 h liveness reuse rule for evaluation + fresh check for apply.
-4. L2 Haiku screen through the `claude` command (5 jobs per call), code score, eval against a labelled set.
+4. L2 Haiku screen through the `claude` command (5 jobs per call), code score, eval against a labelled set (done: 35/35 on German and agency).
 5. `jobs-funnel.mjs` + rewritten `linkedin-scan` mode (scan → screen → ask) + new
    `linkedin-eval` mode + concise L3 house rule.
 6. Later: more source adapters (`sources/stepstone.mjs` …), mirror `scan.mjs` ATS results into the DB.
@@ -472,4 +473,6 @@ Still open (recommendation in brackets):
 13. Very long JDs: cap the text sent or send whole? [cap at 12,000 chars, marked `[cut]`; German / agency statements sit early or in the requirements block, and a cut quote still passes the evidence check]
 14. Default jobs per run (`--limit`)? [100 = 20 calls]
 16. Score without a model fit? [in code, 0–5: `1 + 4 × (matched + 1) / (total + 2)` where total = `must_have_skills` and matched = those also in `extractSkills(cv.md)` (both through the `skill-extract.mjs` vocabulary, so "LLMs" and "LLM" match); minus 1.5 for `german_required`, minus 1.0 for `agency`; `german_nice` and `jd_language = de` shown as flags only]
+19. Does "German B2 minimum" count as `german_required`? Today only fluent / very good / business / C1 / C2 / native do (decision 17); 2 of 135 jobs say B2. [yes, if you do not have B2 German: it is still a hard requirement]
+20. Agencies known by name but not by text (Instaffo, Findr, SoTalent, Pyramid: 8 of 135): a short list of agency company names checked in code? [yes, user-editable, in `config/profile.yml` or a small `data/jobs` file; a name lookup is a fact, not a text judgment]
 18. Next platform after LinkedIn (StepStone? Indeed? XING?) — only affects the order of later adapters.

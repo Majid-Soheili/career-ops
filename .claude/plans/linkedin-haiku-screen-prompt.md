@@ -1,6 +1,6 @@
 # Draft: Haiku screen prompt (L2, `jobs-screen.mjs`)
 
-Companion to `linkedin-static-funnel.md` → L2. Draft only; final text lives in code (phase 4.1).
+Companion to `linkedin-static-funnel.md` → L2. Final text lives in `lib/screen-prompt.mjs` (built 2026-11-19; eval 35/35 on German / agency).
 2026-11-19: slimmed. No brief / CV sent; Haiku only extracts facts from the posting. No fit, verdict or skill matching from the model.
 
 ## How it is sent
@@ -10,7 +10,7 @@ claude -p "<user message>"
   --model haiku --effort low
   --system-prompt "<system prompt>"
   --json-schema '<schema>'
-  --tools "" --disallowedTools "*" --safe-mode
+  --tools "" --safe-mode            # NOT --disallowedTools "*": it blocks StructuredOutput
   --output-format json
 cwd = fresh mkdtempSync dir outside the repo, removed after the call
 ```

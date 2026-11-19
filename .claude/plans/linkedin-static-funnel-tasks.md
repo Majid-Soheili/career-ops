@@ -1,7 +1,7 @@
 # Tasks: low-token job funnel (LinkedIn first)
 
 Companion to `.claude/plans/linkedin-static-funnel.md` (the design). This file is the
-step-by-step build list. Branch: `feature/linkedin-scan`. Status: **phases 0–2 done 2026-11-19** (phase 1 verified with two real LinkedIn runs, phase 2 on the 135 stored jobs); **L1 prescore removed the same day** (task 4.6, done early).
+step-by-step build list. Branch: `feature/linkedin-scan`. Status: **phases 0–2 done 2026-11-19** (phase 1 verified with two real LinkedIn runs, phase 2 on the 135 stored jobs); **L1 prescore removed the same day** (task 4.6, done early); **phase 4 done 2026-11-19** (Haiku screen, eval passed, all 135 jobs screened).
 
 Rules for every task:
 - Tick the box when the code **and** its tests pass (`node --test tests/<file>`), then run
@@ -226,39 +226,42 @@ pages; nothing is written to `pipeline.md` at scan time.
 
 Decisions 7–11, 15, 17 and open questions 12–14, 16 in the plan. Prompt, schema and checks: `.claude/plans/linkedin-haiku-screen-prompt.md`.
 
-### 4.1 Prompt builder (`lib/screen-prompt.mjs`, pure)
-- [ ] `SYSTEM_PROMPT`: short fixed instructions only (no brief / CV, decision 15).
-- [ ] `batchMessage(jobs)`: ≤ 5 jobs, each `===== JOB id=<id> =====` / title / company / location / JD / `===== END JOB id=<id> =====`.
-- [ ] `SCREEN_SCHEMA` (JSON schema from the draft).
-- [ ] Test: 5 jobs → 5 start + 5 end lines with the right ids; JD containing `=====` does not break the format; system prompt stable byte-for-byte across calls.
+### 4.1 Prompt builder (`lib/screen-prompt.mjs`, pure) — done
+- [x] `SYSTEM_PROMPT`: short fixed instructions only (no brief / CV, decision 15).
+- [x] `batchMessage(jobs)`: ≤ 5 jobs, each `===== JOB id=<id> =====` / title / company / location / JD / `===== END JOB id=<id> =====`; a run of 5+ `=` inside a JD is shortened so it cannot fake a separator; JD cut at 12,000 chars + `[cut]`.
+- [x] `SCREEN_SCHEMA` (9 fields, `additionalProperties: false`).
 
-### 4.2 Result checks (`lib/screen-check.mjs`, pure)
-- [ ] `checkBatch(sent, result)`: ids returned = ids sent, each once.
-- [ ] "JD has no German mention" = no match for `\bdeutsch|\bgerman\b` (so "Germany" does not count). Both flags false but a mention found → the job is still accepted, with a `german-unchecked` flag so the shortlist shows it (a missed German requirement is the costly error).
-- [ ] `evidenceFound(quote, jd)`: whitespace / quote-mark normalised substring; `""` allowed only when the matching flag is false and the JD has no German mention.
-- [ ] Not both German flags; a true German flag needs a non-empty `german_evidence` (decision 17).
-- [ ] `screenScore(fields, cvSkills)`: the code score (open question 16), never from the model. JD text capped at 12,000 chars with `[cut]` (open question 13).
-- [ ] Test fixtures: valid batch; missing id; extra id; repeated id; quote from the neighbouring job (must fail); invented quote; both German flags true.
+### 4.2 Result checks + score (`lib/screen-check.mjs`, pure) — done
+- [x] `checkBatch(sent, output)`: each id sent comes back once (missing / repeated → that job fails; extra ids ignored and reported).
+- [x] `evidenceFound(quote, jd)`: quote marks, dashes, markdown, spacing and case normalised; a quote shortened with `…` matches part by part. Catches invented quotes and quotes from the neighbouring job.
+- [x] Not both German flags; a true German flag needs a quote. Both false, no quote, but the JD matches `\bdeutsch(?!land)|\bgerman\b` → accepted with flag `german-unchecked`.
+- [x] `screenScore`: `1 + 4 × (matched+1)/(total+2)` − 1.5 German required − 1.0 agency. A must-have skill counts as matched through the `skill-extract.mjs` vocabulary, else by its name as a whole word in `cv.md` (the vocabulary misses e.g. LangGraph).
 
-### 4.3 CLI call (`callHaiku(system, message)`)
-- [ ] `execFileSync('claude', ['-p', message, '--model', 'haiku', '--effort', 'low', '--system-prompt', system, '--json-schema', schema, '--tools', '', '--disallowedTools', '*', '--safe-mode', '--output-format', 'json'], { cwd: mkdtempSync(...) })`, timeout 120 s, temp dir removed in `finally`.
-- [ ] Unknown-flag error on `--safe-mode` → same call once without it.
-- [ ] Answer read from the result's `structured_output` field (confirm the field name on the first real call); usage tokens stored per call.
-- [ ] Test (stubbed spawn): `cwd` outside the repo; tools off; safe-mode fallback; timeout → jobs stay `new`.
+### 4.3 CLI call (`lib/screen-call.mjs`) — done
+- [x] Flags: `-p --model haiku --effort low --system-prompt --json-schema --tools "" --safe-mode --output-format json`, temp-dir `cwd`, timeout 120 s, `SIGKILL`.
+- [x] **Changed from the plan: no `--disallowedTools "*"`.** `--json-schema` answers through a built-in `StructuredOutput` tool; the blanket deny blocked it and Haiku fell back to free text over 4 turns. `--tools ""` alone removes every real tool and keeps `StructuredOutput`. Answer = the result's `structured_output` (confirmed on a real call).
+- [x] Unknown `--safe-mode` → same call once without it, remembered for the run. Error messages never contain the prompt.
+- [x] Tokens = input + cache creation + cache read; output; `total_cost_usd` stored (list price, informational; the call runs on the subscription).
 
-### 4.4 Script `jobs-screen.mjs`
-- [ ] Reads `stage = new`, batches of 5, `--limit N` (default 100), `--source`, `--dry-run` (prints system prompt + one batch message, no call), `--json`.
-- [ ] Per job: `screens` row (`level = haiku`, model, the 9 fields in `details`, flags `jd-german` / `german-required` / `german-nice` / `agency` / `german-unchecked`, code score in `score`, one-line `reason`, tokens), `stage = screened`, one transaction per batch.
-- [ ] Rewrites `data/jobs/shortlist.md` (already sorts by `score`); `keywords stats` gains the average score.
-- [ ] Failed checks → that job retried alone once → else `screen_failed`, listed in the summary. Never dropped.
-- [ ] Test: second run screens 0 jobs; a failed job stays retryable.
+### 4.4 Script `jobs-screen.mjs` — done
+- [x] Reads `stage = new` with a JD, batches of 5, one call at a time, `--limit` (default 100), `--source`, `--dry-run`, `--json`.
+- [x] Per job: `screens` row (`level = haiku`, model, the 9 fields + matched / missing in `details`, flags, score, one-line reason, token share), `stage = screened`; one `runs` row (`kind = screen`, calls, cost).
+- [x] Failed checks or a failed call → that job retried alone once → else a `screen_failed` row, job stays `new` (next run retries it). 3 call errors in a row, or a fatal one (command missing, logged out) → run stops; jobs not reached stay `new` with nothing recorded.
+- [x] Shortlist rewritten; `keywords stats` gains average score and no longer counts failed screens.
+- [x] Tests `tests/jobs-screen.test.mjs` (16, stubbed spawn / call): batch format, quote checks with the real trap sentences, score, temp `cwd` outside the repo, no `--disallowedTools`, safe-mode fallback, retry-alone, fatal stop, second run screens 0, eval, L1 comparison, dry run never calls `claude`.
 
-### 4.5 Eval on real jobs
-- [ ] Labelled set `data/jobs/screen-eval.jsonl` (user data, gitignored, because it holds full JDs; never under `tests/`): ~30 jobs from `jobs.db`, hand labels for `german_required`, `german_nice`, `agency`. Must include the known traps: "Sehr gute Deutschkenntnisse, gute Englischkenntnisse von Vorteil", a consultancy "für unsere Kunden", "Germany" in the location, an English JD with "fließend Deutsch", "German is a plus", a German-written JD with no stated German level (expected: not required, `jd_language = de`).
-- [ ] `node jobs-screen.mjs --eval <file>`: runs the batches, prints accuracy per field, every disagreement with its quote, tokens per job. Writes nothing to the DB.
-- [ ] Target: 0 errors on `german_required` (the costly mistake), ≤ 1 on `german_nice` / `agency`.
-- [ ] Stability: run twice, and once with the batch order shuffled → same labels.
-- [ ] Compare with the stored L1 results (`screens.level = prescore`) on all 135 jobs: list jobs where Haiku and L1 disagree on German / agency; check each by hand.
+### 4.5 Eval on real jobs — done 2026-11-19
+- [x] Labelled set `data/jobs/screen-eval.jsonl` (labels only; JDs read from `jobs.db` by id): 35 jobs, 18 German-required, 7 German-nice, 4 agency, with all the listed traps.
+- [x] `node jobs-screen.mjs --eval <file> [--shuffle]`: accuracy per field, every disagreement with its quote, tokens per job; writes nothing.
+- [x] Result: German required 35/35, German nice 35/35, agency 35/35 (run 1 had 2 "errors" that were wrong hand labels, ICEYE and Reply; the quotes proved Haiku right). Same labels on a second run and on a shuffled run. ~2,550 tokens per job, 7 calls for 35 jobs.
+- [x] Not stable: `seniority` (10 of 35 differ across 3 runs; display only) and the wording of `must_have_skills` → score spread median 0.2, max 1.4, 5 of 35 above 0.5.
+- [x] Real run on all 135 jobs: 27 calls, 0 failed checks, ~2,600 tokens per job. Flags: german-required 58, jd-german 56, agency 16, german-nice 11, german-unchecked 3.
+- [x] `--compare-l1` on the 135: German required 127 same; Haiku right on all 6 it added (L1 missed "Ausgezeichnete Kommunikationsfähigkeiten in Englisch und Deutsch", ICEYE "native level speaker", SAP's English sentence…); the 2 only L1 flagged say German **B2** minimum (open question 19). Agency: Haiku added 5 real ones (Randstad "für einen renommierten Kunden", AI Futures); L1 had 8 by company name only (Instaffo ×5, Findr, SoTalent, Pyramid) whose text never says "our client" (open question 20).
+
+### 4.7 Follow-ups from the eval (not started; need the user's answers)
+- [ ] Question 19: does "German B2 minimum" count as required? If yes, add B2 to the `german_required` rule in the system prompt and re-run the eval.
+- [ ] Question 20: known-agency company names (Instaffo, Findr, SoTalent, Pyramid…) as a small list in code / user config, setting `agency` without the model?
+- [ ] Optional: steady the score — ask for required skills only, at most 8, from the requirements section; re-measure the spread.
 
 ### 4.6 Remove L1 — done 2026-11-19 (early: 4.5 compares against stored rows, not the code)
 - [x] Deleted `jobs-prescore.mjs`, `lib/prescore.mjs`, `templates/prescore.example.yml`, `tests/jobs-prescore.test.mjs`.
