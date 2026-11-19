@@ -66,6 +66,7 @@ test('promote writes the JD file and one pipeline line, once; stats / show / exp
     source: 'linkedin', sourceJobId: '4300000002', url: 'https://www.linkedin.com/jobs/view/4300000002/',
     company: 'Beta', title: 'Data Engineer', stage: 'new',
   });
+  db.prepare(`INSERT INTO screens (job_id, level, score, flags, details, created_at) VALUES (?, 'haiku', 4, '[]', '{}', ?)`).run(id, new Date().toISOString());
   db.close();
 
   const p1 = cli(root, 'promote', String(id));
@@ -110,4 +111,31 @@ test('shortlist and keywords stats from the command line', async () => {
   assert.equal(cli(root, 'shortlist', '--min-score', 'x').code, 2);
   assert.equal(cli(root, 'keywords', 'stats').code, 0);
   assert.equal(cli(root, 'keywords', 'stats', '--since', 'week').code, 2);
+});
+
+test('mark-evaluated: needs --report, takes "4.2/5", shows in show; --eligible filters the shortlist', async () => {
+  const root = tempRoot();
+  const db = await openJobsDb({ path: jobsDbPath(root), dataRoot: root });
+  const id = insertJob(db, {
+    source: 'linkedin', sourceJobId: '4300000101', url: 'https://www.linkedin.com/jobs/view/4300000101/',
+    company: 'Gamma', title: 'ML Engineer', stage: 'screened', jdText: 'x',
+  });
+  const agency = insertJob(db, {
+    source: 'linkedin', sourceJobId: '4300000102', url: 'https://www.linkedin.com/jobs/view/4300000102/',
+    company: 'Delta Recruiting', title: 'AI Engineer', stage: 'screened', jdText: 'x',
+  });
+  const at = new Date().toISOString();
+  db.prepare(`INSERT INTO screens (job_id, level, score, flags, details, created_at) VALUES (?, 'haiku', 4, '[]', '{}', ?)`).run(id, at);
+  db.prepare(`INSERT INTO screens (job_id, level, score, flags, details, created_at) VALUES (?, 'haiku', 3, '["agency"]', '{"agency":true,"agency_evidence":"our client"}', ?)`).run(agency, at);
+  db.close();
+  const elig = JSON.parse(cli(root, 'shortlist', '--eligible', '--json').out);
+  assert.deepEqual(elig.map((r) => r.id), [id]);
+  assert.match(cli(root, 'show', String(agency)).out, /not eligible — agency: "our client"/);
+  assert.equal(cli(root, 'mark-evaluated', String(id)).code, 2);
+  assert.equal(cli(root, 'mark-evaluated', String(id), '--report', '52', '--score', '9').code, 2);
+  const r = cli(root, 'mark-evaluated', String(id), '--report', '52', '--score', '4.2/5');
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /report 052, 4\.2\/5/);
+  assert.match(cli(root, 'show', String(id)).out, /evaluated: report 052 · 4\.2\/5/);
+  assert.deepEqual(JSON.parse(cli(root, 'shortlist', '--json').out).map((x) => x.id), [agency]);
 });

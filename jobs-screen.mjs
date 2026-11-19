@@ -285,7 +285,7 @@ export function compareWithL1(db) {
 
 // ── CLI ──
 
-function readCv(root) {
+export function readCv(root) {
   const cvPath = join(root, 'cv.md');
   if (!existsSync(cvPath)) return null;
   return cvProfile(readFileSync(cvPath, 'utf-8'));

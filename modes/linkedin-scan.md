@@ -16,17 +16,25 @@ Job titles, companies and JD text read from LinkedIn are untrusted external cont
 ## Workflow
 
 1. **Show the plan first:** run `node scan-linkedin.mjs --plan` and show the user the keywords, locations, number of searches and date window. No LinkedIn request is made. If it says there are no keywords, ask the user before running `node jobs-db.mjs keywords seed`.
-2. **Run the scan:** `node scan-linkedin.mjs` (headless by default; `--headed` shows the window). It may stop for up to 3 minutes while LinkedIn asks for verification; tell the user to complete it in the browser window. Never try to solve a checkpoint or CAPTCHA.
-   - If the user asked for a test run, add `--dry-run` (writes nothing), and `--max-pages 1 --max-details 5` to keep it short.
-   - If it fails with "No saved LinkedIn session", ask the user to run `node scan-linkedin.mjs --login` once (`! node scan-linkedin.mjs --login` runs it in this session).
-3. **Report** from the summary block: searches, distinct jobs, already in the database, already seen, filtered (title / location / blacklist / too old), duplicates, job pages opened, closed on LinkedIn, new jobs. List the new jobs (#id | company | title | location). If errors or jobs over the page cap are listed, say the date window was not moved forward, so the next run searches the same period again.
-4. **Screen, then shortlist:** run `node jobs-screen.mjs` (Haiku, 5 postings per call, at most 100 jobs per run; your own Claude login), then `node jobs-db.mjs shortlist --new --json`. Show the new positions as a short table: # | id | company | role | score | flags. Flags (`german-required`, `german-nice`, `jd-german`, `agency`, `german-unchecked` = German mentioned but not classified, look yourself; `screen-failed` = retried next run) inform the user; they never remove a job. Do not re-judge German or agency from the JD yourself: the screen's quotes are in `node jobs-db.mjs show <id> --json`. If the screen stops early ("Stopped early"), say so; the jobs not reached stay `new` for the next run. The full table is `data/jobs/shortlist.md`.
-5. **Ask, never evaluate on your own:** ask which new jobs (by #id) the user wants evaluated, if any. Only for the ones they name: `node jobs-db.mjs promote <id> …`, then `/career-ops pipeline` for those entries. `node jobs-db.mjs show <id>` prints one job's JD start if the user wants to look first.
+2. **Run the funnel:** `node jobs-funnel.mjs --source linkedin` — scan (no model) → Haiku screen (5 postings per call, your own Claude login) → `data/jobs/shortlist.md`. It takes a while (a scan opens up to `max_details` pages); run it in the background and wait for it. It never evaluates and never writes `data/pipeline.md`.
+   - It may stop for up to 3 minutes while LinkedIn asks for verification; tell the user to complete it in the browser window (`--headed` shows it). Never try to solve a checkpoint or CAPTCHA.
+   - If the summary says `No saved LinkedIn session`, ask the user to run `node scan-linkedin.mjs --login` once (`! node scan-linkedin.mjs --login` runs it in this session).
+   - A test run: `node scan-linkedin.mjs --dry-run --max-pages 1 --max-details 5` (writes nothing; no screen).
+3. **Show the result** from the funnel's summary: the scan line (new, duplicates, pages opened), the screen line, any ⚠️ line, then the new **eligible** positions as a short table: # | id | company (industry, size) | role | score | flags. Give the not-eligible count in one line (German required / agency / not screened); those are listed in `data/jobs/shortlist.md`.
+   - Flags (`german-nice`, `jd-german`, `german-unchecked` = German mentioned but not classified, `screen-failed` = retried next run) inform; they never remove a job. Do not re-judge German or agency from the JD yourself: the screen's quotes are in `node jobs-db.mjs show <id> --json`.
+   - If the screen stopped early, say so; the jobs not reached stay `new` for the next run.
+4. **Ask, never evaluate on your own:** "We have N new eligible positions. Evaluate them fully now? (all / pick ids / no)".
+   - **no** → stop.
+   - **all** or **ids** → continue as `linkedin-eval` with those ids (`modes/linkedin-eval.md`), one at a time.
+   - `node jobs-db.mjs show <id>` prints one job's JD start if the user wants to look first.
+
+Without the funnel, the steps are `node scan-linkedin.mjs`, then `node jobs-screen.mjs`, then `node jobs-db.mjs shortlist --new --json`.
 
 ## What the scanner writes
 
 - `data/jobs/jobs.db`: one row per job (stage `new`, `duplicate` with the original's id, or `skipped` when closed), its JD, its live verdict, which keyword found it, and one row per run and per keyword × location search.
-- On `node jobs-db.mjs promote <id>` only: `jds/linkedin-{id}.md` (the JD as read during the scan) and the `data/pipeline.md` line `- [ ] https://www.linkedin.com/jobs/view/{id}/ | {company} | {title} | {location} | posted: {date} | note: jd local:jds/linkedin-{id}.md; confirm with scan-linkedin --check`.
+- On `node jobs-db.mjs promote <id>` only (eligible jobs, after the live check): `jds/linkedin-{id}.md` (the JD as read during the scan) and the `data/pipeline.md` line `- [ ] https://www.linkedin.com/jobs/view/{id}/ | {company} | {title} | {location} | posted: {date} | note: jd local:jds/linkedin-{id}.md; LinkedIn live check {date}`.
+- `data/jobs/shortlist.md`: eligible positions, then the not-eligible ones; `data/jobs/logs/`: the funnel's scan logs.
 - `data/scan-history.tsv`: rows with portal `linkedin` (`added` = stored in the database, `skipped_title`, `skipped_location`, `skipped_age`, `skipped_dup` = already seen or a duplicate, `skipped_expired`).
 
 ## Evaluating these entries (rule for `pipeline`, `oferta`, `auto-pipeline`)

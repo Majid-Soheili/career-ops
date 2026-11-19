@@ -1,0 +1,197 @@
+#!/usr/bin/env node
+
+/**
+ * jobs-funnel.mjs — the whole job funnel in one command (fork-only, branch
+ * feature/linkedin-scan): scan → Haiku screen → shortlist.
+ *
+ *   L0  scan each enabled source into data/jobs/jobs.db (scan-linkedin.mjs; no model)
+ *   L2  jobs-screen: Haiku reads every new job (5 per call, your own Claude login)
+ *   →   data/jobs/shortlist.md, and a short summary with the new positions
+ *
+ * Never evaluates and never writes data/pipeline.md: full evaluation is only
+ * `/career-ops linkedin-eval` (or `jobs-db.mjs promote`) for jobs the user picks.
+ * Running it twice in a row costs nothing the second time: the scan skips jobs
+ * already in the database before opening a page, and the screen only reads
+ * jobs at stage `new`.
+ *
+ * Usage:
+ *   node jobs-funnel.mjs                    # all enabled sources
+ *   node jobs-funnel.mjs --source linkedin
+ *   node jobs-funnel.mjs --skip-scan        # screen + shortlist only
+ *   node jobs-funnel.mjs --skip-screen      # scan + shortlist only
+ *   node jobs-funnel.mjs --headed           # show the scan's browser window
+ *   node jobs-funnel.mjs --json
+ */
+
+import { spawn } from 'child_process';
+import { createWriteStream, mkdirSync, readFileSync } from 'fs';
+import { join, dirname } from 'path';
+import { fileURLToPath } from 'url';
+import { getCareerOpsRoot } from './path-resolver.mjs';
+import { isMainModule } from './lib/is-main-module.mjs';
+import { flagValue, hasFlag, validateFlags } from './lib/cli-flags.mjs';
+import { openJobsDb, jobsDbPath, shortlistRows } from './lib/jobs-db.mjs';
+import { writeShortlist } from './lib/shortlist.mjs';
+import { runScreen, readCv, DEFAULT_LIMIT } from './jobs-screen.mjs';
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+
+/** The scanner command of each source the funnel knows how to run. */
+export const SCANNERS = Object.freeze({ linkedin: 'scan-linkedin.mjs' });
+
+const KNOWN_FLAGS = ['--source', '--skip-scan', '--skip-screen', '--headed', '--json', '--help', '-h'];
+const VALUE_FLAGS = ['--source'];
+const USAGE = `Usage: node jobs-funnel.mjs [--source S] [--skip-scan] [--skip-screen] [--headed] [--json]
+  Scan (no model) → Haiku screen (your own Claude login) → data/jobs/shortlist.md.
+  Never evaluates and never writes data/pipeline.md.`;
+
+/**
+ * Default scan step: the source's scanner as a child process, its output to a
+ * log file (the summary below is read from the database's runs table).
+ * Returns { code, log, tail }.
+ */
+export function spawnScanner(root, source, { headed = false } = {}) {
+  const script = SCANNERS[source];
+  const logDir = join(root, 'data', 'jobs', 'logs');
+  mkdirSync(logDir, { recursive: true });
+  const log = join(logDir, `scan-${source}-${new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)}.log`);
+  return new Promise((resolve) => {
+    const out = createWriteStream(log);
+    const child = spawn(process.execPath, [join(HERE, script), ...(headed ? ['--headed'] : [])], { stdio: ['ignore', 'pipe', 'pipe'] });
+    child.stdout.pipe(out, { end: false });
+    child.stderr.pipe(out, { end: false });
+    // Checkpoints need the user: pass those lines through.
+    child.stderr.on('data', (b) => { for (const l of String(b).split('\n')) if (/verif|checkpoint|captcha|log ?in|session/i.test(l)) process.stderr.write(`  ${l.trim()}\n`); });
+    child.on('error', (err) => { out.end(); resolve({ code: 1, log, tail: [err.message] }); });
+    child.on('close', (code) => {
+      out.end(() => {
+        let tail = [];
+        try { tail = readFileSync(log, 'utf-8').trim().split('\n').slice(-15); } catch { /* none */ }
+        resolve({ code: code ?? 1, log, tail });
+      });
+    });
+  });
+}
+
+/** Sources to run: --source, else every enabled source the funnel has a scanner for. */
+export function funnelSources(db, only = null) {
+  const enabled = db.prepare('SELECT name FROM sources WHERE enabled = 1 ORDER BY name').all().map((r) => r.name);
+  const names = only ? [only] : enabled;
+  return names.filter((n) => SCANNERS[n]);
+}
+
+/**
+ * Run the funnel. Steps are injectable for tests:
+ *   scan(source) → { code, log?, tail? }   (writes a `runs` row of kind scan)
+ *   call         → the Haiku call for runScreen
+ * Returns the summary object.
+ */
+export async function runFunnel(db, root, { source = null, skipScan = false, skipScreen = false, headed = false, scan, call, cv, now = () => Date.now(), progress = () => {} } = {}) {
+  const startedAt = new Date(now()).toISOString();
+  const summary = { startedAt, sources: [], scans: [], screen: null, newRows: [], shortlist: null, problems: [] };
+  const sources = funnelSources(db, source);
+  summary.sources = sources;
+  if (source && !SCANNERS[source]) summary.problems.push(`no scanner for source "${source}"`);
+
+  if (!skipScan) {
+    for (const s of sources) {
+      progress(`Scanning ${s}…`);
+      const res = await (scan ? scan(s) : spawnScanner(root, s, { headed }));
+      const run = db.prepare(`SELECT * FROM runs WHERE kind = 'scan' AND source = ? AND started_at >= ? ORDER BY id DESC LIMIT 1`).get(s, startedAt) || null;
+      const errors = run?.errors ? JSON.parse(run.errors) : [];
+      summary.scans.push({
+        source: s, code: res.code, log: res.log || null,
+        cards: run?.cards ?? 0, newJobs: run?.new_jobs ?? 0, duplicates: run?.duplicates ?? 0, pagesOpened: run?.pages_opened ?? 0,
+        errors: errors.length,
+      });
+      if (res.code !== 0) summary.problems.push(`${s} scan exited ${res.code}${res.tail?.length ? `:\n    ${res.tail.slice(-5).join('\n    ')}` : ''}${res.log ? `\n    full log: ${res.log}` : ''}`);
+    }
+  }
+
+  if (!skipScreen) {
+    if (!cv) cv = readCv(root);
+    if (!cv) summary.problems.push('cv.md not found in the data root: screen skipped (the score needs it)');
+    else {
+      progress('Screening new jobs with Haiku…');
+      const r = runScreen(db, { cv, ...(call ? { call } : {}), source, limit: DEFAULT_LIMIT, now, progress });
+      summary.screen = {
+        sent: r.sent, screened: r.screened.length, failed: r.failed.length, left: r.left, noJd: r.noJd,
+        calls: r.calls, callErrors: r.errors?.length || 0, aborted: r.aborted || null, flagCounts: r.flagCounts,
+        tokensIn: r.inputTokens || 0, tokensOut: r.outputTokens || 0,
+      };
+      if (r.aborted) summary.problems.push(`screen stopped early: ${r.aborted}`);
+    }
+  }
+
+  const sl = writeShortlist(db, root, { source });
+  summary.shortlist = { path: sl.path, total: sl.rows.length, eligible: sl.rows.filter((x) => x.eligible).length };
+  const sinceRow = skipScan
+    ? db.prepare(`SELECT started_at FROM runs WHERE kind = 'scan' AND finished_at IS NOT NULL ORDER BY id DESC LIMIT 1`).get()
+    : { started_at: startedAt };
+  const since = sinceRow?.started_at || '9999';
+  summary.newRows = shortlistRows(db, { source, onlyNewSince: since }).map((x) => ({
+    id: x.id, company: x.company, title: x.title, location: x.location, industry: x.company_industry || null, size: x.company_size || null,
+    score: x.screen_score, flags: x.screen_flags, reason: x.screen_reason, eligible: x.eligible, ineligibleReason: x.ineligible_reason || null,
+  }));
+  // Eligible first, each part best score first (shortlistRows order).
+  summary.newRows.sort((a, b) => Number(b.eligible) - Number(a.eligible));
+  return summary;
+}
+
+/** The 10–20 line text summary (plus one line per new position). */
+export function renderSummary(s, root = '') {
+  const lines = [];
+  for (const sc of s.scans) {
+    lines.push(`Scan ${sc.source}: ${sc.newJobs} new · ${sc.duplicates} duplicates · ${sc.pagesOpened} pages opened · ${sc.cards} result cards${sc.errors ? ` · ${sc.errors} search error(s)` : ''}`);
+  }
+  if (s.screen) {
+    const sc = s.screen;
+    lines.push(`Screen (Haiku): ${sc.screened} screened in ${sc.calls} call(s)${sc.failed ? ` · ${sc.failed} failed checks (retried next run)` : ''}${sc.callErrors ? ` · ${sc.callErrors} call error(s)` : ''}${sc.left > sc.failed ? ` · ${sc.left - sc.failed} still waiting` : ''}${sc.noJd ? ` · ${sc.noJd} without JD` : ''}`);
+  }
+  for (const p of s.problems) lines.push(`⚠️  ${p}`);
+  const el = s.newRows.filter((r) => r.eligible);
+  lines.push('', `New positions: ${s.newRows.length} (${el.length} eligible for full evaluation)`);
+  el.forEach((r, i) => {
+    const flags = (r.flags || []).length ? ` [${r.flags.join(', ')}]` : '';
+    const co = r.industry ? `${r.company} (${r.industry}${r.size ? `, ${r.size}` : ''})` : r.company;
+    lines.push(`${String(i + 1).padStart(3)}. #${r.id}  ${r.score ?? '—'}  ${co} | ${r.title}${flags}`);
+  });
+  // Not eligible ones in one line: they are in shortlist.md, and promote refuses them anyway.
+  const out = s.newRows.filter((r) => !r.eligible);
+  if (out.length) {
+    const why = {};
+    for (const r of out) { const k = String(r.ineligibleReason || '?').replace(/ \(industry:.*\)$/, ''); why[k] = (why[k] || 0) + 1; }
+    lines.push(`  Not eligible: ${out.length} (${Object.entries(why).map(([k, n]) => `${k} ${n}`).join(', ')}) — listed in shortlist.md`);
+  }
+  if (s.shortlist) lines.push('', `Shortlist: ${s.shortlist.total} position(s), ${s.shortlist.eligible} eligible → ${s.shortlist.path.replace(root ? `${root}/` : '', '')}`);
+  return lines.join('\n');
+}
+
+async function main(args) {
+  if (hasFlag(args, '--help') || hasFlag(args, '-h')) { console.log(USAGE); return 0; }
+  const root = getCareerOpsRoot();
+  const db = await openJobsDb({ path: process.env.CAREER_OPS_JOBS_DB || jobsDbPath(root), dataRoot: root });
+  const json = hasFlag(args, '--json');
+  try {
+    const s = await runFunnel(db, root, {
+      source: hasFlag(args, '--source') ? flagValue(args, '--source') : null,
+      skipScan: hasFlag(args, '--skip-scan'),
+      skipScreen: hasFlag(args, '--skip-screen'),
+      headed: hasFlag(args, '--headed'),
+      progress: json ? () => {} : (m) => console.error(`  ${m}`),
+    });
+    console.log(json ? JSON.stringify(s, null, 2) : renderSummary(s, root));
+    return s.problems.length ? 1 : 0;
+  } finally {
+    db.close();
+  }
+}
+
+if (isMainModule(import.meta.url)) {
+  const args = process.argv.slice(2);
+  validateFlags(args, KNOWN_FLAGS, USAGE, { valueFlags: VALUE_FLAGS });
+  main(args).then((code) => { process.exitCode = code; }, (err) => {
+    console.error('Fatal:', err.message);
+    process.exitCode = 1;
+  });
+}

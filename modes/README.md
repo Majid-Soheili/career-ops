@@ -19,7 +19,8 @@ table in `AGENTS.md` (mirrored in `CLAUDE.md`).
 | `auto-pipeline.md` | (paste a JD/URL) | Full automatic pipeline (evaluate + PDF + tracker) on a pasted JD/URL |
 | `pipeline.md` | `pipeline` | Process the URL inbox (`data/pipeline.md`) |
 | `scan.md` | `scan` | Portal scanner (job discovery) |
-| `linkedin-scan.md` | `linkedin-scan` | LinkedIn search with your own logged-in session (fork-only) |
+| `linkedin-scan.md` | `linkedin-scan` | LinkedIn job funnel with your own logged-in session: scan, Haiku screen, shortlist (fork-only) |
+| `linkedin-eval.md` | `linkedin-eval` | Full evaluation of jobs picked from the job database, eligible ones only (fork-only) |
 | `discover.md` | `discover` | Resolve company names to scannable ATS boards for `portals.yml` |
 | `triage.md` | `triage` | Fast first-pass quick score before full evaluation |
 | `batch.md` | `batch` | Mass processing with headless workers |

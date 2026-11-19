@@ -18,7 +18,7 @@ import { isMainModule } from './lib/is-main-module.mjs';
 import { loadYaml } from './lib/yaml-document.mjs';
 import {
   openJobsDb, jobsDbPath, jobStats, listJobs, getJob, getJd, promoteJob, unpromoteJob, skipJob,
-  liveCheckReusable, setLive, LIVE_REUSE_HOURS,
+  liveCheckReusable, setLive, LIVE_REUSE_HOURS, jobEligibility, markEvaluated,
   addKeyword, listKeywords, findKeyword, setKeywordEnabled, removeKeyword,
   addLocation, listLocations, findLocation, setLocationEnabled, seedFromConfig,
   shortlistRows, latestScanStart, keywordStats,
@@ -31,13 +31,17 @@ const USAGE = `Usage: node jobs-db.mjs <command> [options]
 Jobs
   stats [--source S]                      counts per source and stage
   show <id> [--json]                      one job: row, JD start, screens
-  shortlist [--min-score N] [--new] [--source S] [--json]
+  shortlist [--min-score N] [--new] [--eligible] [--source S] [--json]
                                           ranked positions (not duplicate / skipped / evaluated);
+                                          --eligible: only those full evaluation accepts;
                                           also rewrites data/jobs/shortlist.md
   promote <id> [<id>…]                    send to evaluation: write jds/ file + data/pipeline.md line
-                                          LinkedIn jobs get a live check first (reused if < 48 h);
-                                          closed → skipped; --no-check promotes unconfirmed
-                                          (also undoes a duplicate or skip mark)
+                                          only eligible jobs (screened, not German required, not an
+                                          agency; --force overrides); LinkedIn jobs get a live check
+                                          first (reused if < 48 h); closed → skipped; --no-check
+                                          promotes unconfirmed (also undoes a duplicate or skip mark)
+  mark-evaluated <id> --report N [--score X]
+                                          full evaluation saved: stage evaluated, report, score
   skip <id> --reason "…"                  never screen or evaluate this job
   export --tsv [--source S]               all jobs as TSV on stdout
 
@@ -59,8 +63,8 @@ Database: data/jobs/jobs.db under the career-ops data root.`;
 
 // ── tiny arg parser: positionals + --flag value / --flag ──
 
-const VALUE_FLAGS = new Set(['--source', '--priority', '--note', '--reason', '--geo-id', '--distance-km', '--min-score', '--since']);
-const BOOL_FLAGS = new Set(['--json', '--tsv', '--new', '--no-check', '--help', '-h']);
+const VALUE_FLAGS = new Set(['--source', '--priority', '--note', '--reason', '--geo-id', '--distance-km', '--min-score', '--since', '--report', '--score']);
+const BOOL_FLAGS = new Set(['--json', '--tsv', '--new', '--no-check', '--force', '--eligible', '--help', '-h']);
 
 export function parseArgs(argv) {
   const pos = [];
@@ -131,13 +135,20 @@ async function writePromotion(root, db, job, { checkedAt = null } = {}) {
  * @param {(urls: string[]) => Promise<{url, result, code?, reason?}[]>} [opts.checkLive]
  * @param {(verdicts: object[]) => Promise<number>} [opts.recordExpired]
  */
-export async function promoteJobs(db, root, ids, { noCheck = false, now = () => Date.now(), log = out, checkLive, recordExpired } = {}) {
+export async function promoteJobs(db, root, ids, { noCheck = false, force = false, now = () => Date.now(), log = out, checkLive, recordExpired } = {}) {
   let failed = 0;
   const todo = [];
   for (const id of ids) {
     const job = getJob(db, id);
     if (!job) { log(`#${id}: no such job`); failed++; continue; }
     if (job.promoted_at) { log(`#${id}: already promoted (${job.promoted_at.slice(0, 10)}), nothing written`); continue; }
+    // Gate (plan decision 21): full evaluation only for screened jobs that are not German required / agency.
+    const gate = jobEligibility(db, job.id);
+    if (!gate.eligible && !force) {
+      log(`#${id}: not eligible — ${gate.reason}${gate.quote ? `: "${gate.quote}"` : ''}. Not promoted (--force to promote anyway)`);
+      failed++;
+      continue;
+    }
     todo.push(job);
   }
 
@@ -224,7 +235,7 @@ async function cmdJobs(cmd, pos, flags, { db, root }) {
       const screens = db.prepare('SELECT * FROM screens WHERE job_id = ? ORDER BY id').all(job.id);
       const keywords = db.prepare('SELECT k.keyword FROM job_keywords jk JOIN keywords k ON k.id = jk.keyword_id WHERE jk.job_id = ?').all(job.id).map((r) => r.keyword);
       if (flags.json) {
-        out(JSON.stringify({ job, keywords, screens, jd: jd?.text ?? null }, null, 2));
+        out(JSON.stringify({ job, keywords, eligibility: jobEligibility(db, job.id), screens, jd: jd?.text ?? null }, null, 2));
         return 0;
       }
       out(printJobLine(job));
@@ -233,6 +244,11 @@ async function cmdJobs(cmd, pos, flags, { db, root }) {
       if (job.workplace || job.applicants) out(`  ${[job.workplace, job.applicants].filter(Boolean).join(' · ')}`);
       if (keywords.length) out(`  found by: ${keywords.join(', ')}`);
       if (job.skip_reason) out(`  skipped: ${job.skip_reason}`);
+      if (job.report) out(`  evaluated: report ${job.report}${job.eval_score != null ? ` · ${job.eval_score}/5` : ''} (${String(job.eval_at || '').slice(0, 10)})`);
+      else {
+        const gate = jobEligibility(db, job.id);
+        out(`  full evaluation: ${gate.eligible ? 'eligible' : `not eligible — ${gate.reason}${gate.quote ? `: "${gate.quote}"` : ''}`}`);
+      }
       for (const s of screens) out(`  ${s.level}: ${s.verdict || ''} ${s.score ?? ''} ${s.reason || ''}`);
       out(jd ? `\n${jd.text.slice(0, 600)}${jd.text.length > 600 ? '\n…' : ''}` : '\n(no JD stored)');
       return 0;
@@ -243,12 +259,13 @@ async function cmdJobs(cmd, pos, flags, { db, root }) {
       const source = flags.source || null;
       const newSince = latestScanStart(db, { source });
       const { path } = writeShortlist(db, root, { source });
-      const rows = shortlistRows(db, { source, minScore, onlyNewSince: flags.new ? (newSince || '9999') : null });
+      const rows = shortlistRows(db, { source, minScore, onlyNewSince: flags.new ? (newSince || '9999') : null, eligibleOnly: !!flags.eligible });
       if (flags.json) {
         out(JSON.stringify(rows.map((r, i) => ({
           n: i + 1, id: r.id, source: r.source, company: r.company, title: r.title, location: r.location, url: r.url,
           industry: r.company_industry || null, size: r.company_size || null,
           score: r.screen_score, flags: r.screen_flags, reason: r.screen_reason, stage: r.stage, new: !!(newSince && r.first_seen >= newSince),
+          eligible: r.eligible, ineligible_reason: r.ineligible_reason || null, promoted: !!r.promoted_at,
         })), null, 2));
         return 0;
       }
@@ -263,8 +280,23 @@ async function cmdJobs(cmd, pos, flags, { db, root }) {
     }
     case 'promote': {
       if (!pos.length) throw new UsageError('promote needs at least one job id');
-      const failed = await promoteJobs(db, root, pos, { noCheck: !!flags['no-check'] });
+      const failed = await promoteJobs(db, root, pos, { noCheck: !!flags['no-check'], force: !!flags.force });
       return failed ? 1 : 0;
+    }
+    case 'mark-evaluated': {
+      if (pos.length !== 1) throw new UsageError('mark-evaluated needs one job id');
+      const report = flags.report;
+      if (!report || !/^\d+$/.test(report)) throw new UsageError('mark-evaluated needs --report N (the report number)');
+      let score = null;
+      if (flags.score != null) {
+        score = Number(String(flags.score).replace(/\/5$/, ''));
+        if (!Number.isFinite(score) || score < 0 || score > 5) throw new UsageError('--score must be a number from 0 to 5');
+      }
+      const job = getJob(db, pos[0]);
+      if (!job) { out(`#${pos[0]}: no such job`); return 1; }
+      markEvaluated(db, job.id, { report: report.padStart(3, '0'), score });
+      out(`#${job.id}: evaluated — report ${report.padStart(3, '0')}${score != null ? `, ${score}/5` : ''} — ${job.company} | ${job.title}`);
+      return 0;
     }
     case 'skip': {
       if (!pos[0]) throw new UsageError('skip needs a job id');

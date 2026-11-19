@@ -278,35 +278,34 @@ Decisions 7–11, 15, 17 and open questions 12–14, 16 in the plan. Prompt, sch
 ## Phase 5 — Orchestrator, commands, concise evaluation
 
 ### 5.1 `jobs-funnel.mjs`
-- [ ] `--source linkedin` (default all enabled sources): scan → screen → shortlist.
-- [ ] Prints a 10–20 line summary: new / duplicates / pages opened / Haiku calls / failures,
-  then the new rows best score first (numbered, with job ids and flags).
-- [ ] `--skip-scan`, `--skip-screen`, `--json`.
-- [ ] Idempotency test: run twice with stubs → second run 0 page loads, 0 LLM calls, 0 pipeline lines.
+- [x] `--source linkedin` (default all enabled sources): scan → screen → shortlist. Scan runs as a child process, output to `data/jobs/logs/`; numbers read from the `runs` row.
+- [x] Prints a short summary: new / duplicates / pages opened / Haiku calls / failures,
+  then the new **eligible** rows best score first (numbered, ids, industry, size, flags); not-eligible ones as one count line (keeps what the agent reads short).
+- [x] `--skip-scan`, `--skip-screen`, `--json`, `--headed`.
+- [x] Idempotency test (`tests/jobs-funnel.test.mjs`): run twice with stubs → second run 0 page loads, 0 LLM calls, 0 pipeline lines.
 
 ### 5.2 `/career-ops linkedin-scan` (rewrite `modes/linkedin-scan.md`)
-- [ ] Steps: run `node jobs-funnel.mjs --source linkedin` → show the table → ask
+- [x] Steps: run `node jobs-funnel.mjs --source linkedin` → show the table → ask
   "We have N potential positions. Evaluate them fully now? (all / pick numbers / no)".
-- [ ] "no" → stop; "all"/numbers → continue as `linkedin-eval` with those ids.
-- [ ] Keep the existing login, `--check` and Block G rules.
+- [x] "no" → stop; "all"/ids → continue as `linkedin-eval` with those ids.
+- [x] Keep the existing login, `--check` and Block G rules.
 
 ### 5.3 `/career-ops linkedin-eval` (new `modes/linkedin-eval.md`)
-- [ ] Gate (decision 21) in `lib/jobs-db.mjs`: `isEligible(job)` = latest screen exists, `german_required = false`, `agency = false`. `promote` refuses ineligible ids with the reason + quote; `--force` overrides.
-- [ ] `shortlist --eligible`; `linkedin-eval` with no argument lists only eligible jobs, and with ids skips ineligible ones (prints why).
-- [ ] Evaluation reads only `jds/linkedin-{id}.md` (written by `promote` from `jd.text`); no LinkedIn open / WebFetch for the JD.
-- [ ] Tests: promote refuses german-required / agency / unscreened; `--force` passes; eligible job writes the JD file from the DB.
-- [ ] No argument → `node jobs-db.mjs shortlist` → ask which.
-- [ ] With numbers or ids → for each, one at a time: skip if already evaluated (print its
+- [x] Gate (decision 21) in `lib/jobs-db.mjs`: `screenEligibility` / `jobEligibility` = latest Haiku screen accepted, flags without `german-required` / `agency` (so an agency industry counts too). `promote` refuses ineligible ids with the reason + quote; `--force` overrides. `show` prints it.
+- [x] `shortlist --eligible`; `shortlist.md` split into "Eligible" and "Not eligible" tables; `linkedin-eval` with no argument lists only eligible jobs, and with ids skips ineligible ones (prints why).
+- [x] Evaluation reads only `jds/linkedin-{id}.md` (written by `promote` from `jd.text`); no LinkedIn open / WebFetch for the JD.
+- [x] Tests: promote refuses german-required / agency / unscreened / screen failed; `--force` passes; eligible job writes the JD file from the DB.
+- [x] No argument → `node jobs-db.mjs shortlist --eligible --json` → ask which.
+- [x] With ids (or "top N") → for each, one at a time: skip if already evaluated (print its
   report) → `promote` → liveness rule (phase 3) → concise `oferta` → report + tracker TSV →
   `node jobs-db.mjs mark-evaluated <id> --report N --score X` → tick
   `data/evaluation-checklist.md`.
-- [ ] After all: `node merge-tracker.mjs`.
-- [ ] Add `mark-evaluated` to `jobs-db.mjs` (sets `stage = evaluated`, `report`, `eval_score`, `eval_at`).
-- [ ] Routing line + argument hint in `.claude/skills/career-ops/SKILL.md` and
-  `.agents/skills/career-ops/SKILL.md`.
+- [x] After all: `node merge-tracker.mjs`.
+- [x] Add `mark-evaluated` to `jobs-db.mjs` (sets `stage = evaluated`, `report`, `eval_score`, `eval_at`; `--score 4.2` or `4.2/5`).
+- [x] Routing line + argument hint in `.agents/skills/career-ops/SKILL.md` (`.claude` is a symlink to it) and the four plugin copies (`*-directory/skills/career-ops/SKILL.md`, byte-identical); `README.md` and `modes/README.md` catalog rows.
 
 ### 5.4 Concise evaluation house rule
-- [ ] Add to `modes/_custom.md` (user layer): for jobs from `linkedin-eval`, read the Haiku facts
+- [x] Add to `modes/_custom.md` (user layer): for jobs from `linkedin-eval`, read the Haiku facts
   from `node jobs-db.mjs show <id> --json`, don't recompute language/agency/skills, blocks A–F
   as bullets (cap per block), keep header (URL, Legitimacy, Verification), archived JD and
   Machine Summary.

@@ -13,13 +13,19 @@ const { promoteJobs } = await import('../jobs-db.mjs');
 const H = 3600_000;
 const NOW = Date.parse('2026-11-19T12:00:00Z');
 let n = 0;
-function add(db, over = {}) {
+function screen(db, id, { flags = [], details = {}, verdict = null } = {}) {
+  db.prepare(`INSERT INTO screens (job_id, level, score, verdict, flags, details, created_at) VALUES (?, 'haiku', 3.5, ?, ?, ?, ?)`)
+    .run(id, verdict, JSON.stringify(flags), JSON.stringify(details), new Date(NOW - H).toISOString());
+}
+function add(db, over = {}, scr = {}) {
   n++;
-  return insertJob(db, {
+  const id = insertJob(db, {
     source: 'linkedin', sourceJobId: String(4400000000 + n), url: `https://www.linkedin.com/jobs/view/${4400000000 + n}/`,
     company: `Co ${n}`, title: `AI Engineer ${n}`, location: 'Berlin', stage: 'screened', live: 'active', jdText: 'Python and LLM agents.',
     ...over,
   }, { now: over.at ?? NOW - 2 * H });
+  if (scr !== null) screen(db, id, scr);
+  return id;
 }
 
 test('liveCheckReusable: active and younger than 48 h only', () => {
@@ -94,5 +100,46 @@ test('setLive / findJobByUrl (used by scan-linkedin --check)', async () => {
   setLive(db, id, 'expired', { now: NOW });
   assert.equal(getJob(db, id).live, 'expired');
   assert.equal(findJobByUrl(db, 'https://www.linkedin.com/jobs/view/1/'), null);
+  db.close();
+});
+
+test('gate: unscreened, screen failed, German required and agency are refused; --force passes', async () => {
+  const db = await openJobsDb({ path: jobsDbPath(ROOT), dataRoot: ROOT });
+  const unscreened = add(db, {}, null);
+  const failedScreen = add(db, {}, { verdict: 'screen_failed', flags: ['screen-failed'] });
+  const german = add(db, {}, { flags: ['german-required'], details: { german_evidence: 'Fließend Deutsch (C1)' } });
+  const agency = add(db, {}, { flags: ['agency'], details: { agency: false, agency_by_industry: true, company_industry: 'Staffing and Recruiting' } });
+  const ok = add(db, {}, { flags: ['german-nice'] });
+  const lines = [];
+  const opts = { now: () => NOW, log: (l) => lines.push(l), checkLive: async (u) => u.map((url) => ({ url, result: 'active' })) };
+  const failed = await promoteJobs(db, ROOT, [unscreened, failedScreen, german, agency, ok], opts);
+  assert.equal(failed, 4);
+  for (const id of [unscreened, failedScreen, german, agency]) assert.equal(getJob(db, id).promoted_at, null);
+  assert.ok(getJob(db, ok).promoted_at);
+  const text = lines.join('\n');
+  assert.match(text, new RegExp(`#${unscreened}: not eligible — not screened yet`));
+  assert.match(text, new RegExp(`#${failedScreen}: not eligible — screen screen failed`));
+  assert.match(text, /German required: "Fließend Deutsch \(C1\)"/);
+  assert.match(text, /agency \(industry: Staffing and Recruiting\)/);
+  assert.equal(await promoteJobs(db, ROOT, [german], { ...opts, force: true }), 0);
+  assert.ok(getJob(db, german).promoted_at);
+  db.close();
+});
+
+test('screenEligibility / shortlist --eligible / markEvaluated', async () => {
+  const { screenEligibility, shortlistRows, markEvaluated } = await import('../lib/jobs-db.mjs');
+  assert.equal(screenEligibility(null).eligible, false);
+  assert.equal(screenEligibility({ verdict: null, flags: '["jd-german"]', details: '{}' }).eligible, true);
+  assert.equal(screenEligibility({ verdict: null, flags: null, details: null }).reason, 'not screened yet');
+  const db = await openJobsDb({ path: jobsDbPath(ROOT), dataRoot: ROOT });
+  const good = add(db, {}, { flags: [] });
+  const bad = add(db, {}, { flags: ['agency'], details: { agency: true, agency_evidence: 'für unseren Kunden' } });
+  const rows = shortlistRows(db, { eligibleOnly: true });
+  assert.ok(rows.some((r) => r.id === good) && !rows.some((r) => r.id === bad));
+  assert.equal(shortlistRows(db).find((r) => r.id === bad).ineligible_reason, 'agency');
+  assert.ok(markEvaluated(db, good, { report: '051', score: 4.1, now: NOW }));
+  const j = getJob(db, good);
+  assert.equal(j.stage, 'evaluated'); assert.equal(j.report, '051'); assert.equal(j.eval_score, 4.1);
+  assert.ok(!shortlistRows(db).some((r) => r.id === good), 'evaluated jobs leave the shortlist');
   db.close();
 });
