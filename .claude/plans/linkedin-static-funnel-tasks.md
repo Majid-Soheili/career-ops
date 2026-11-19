@@ -1,7 +1,7 @@
 # Tasks: low-token job funnel (LinkedIn first)
 
 Companion to `.claude/plans/linkedin-static-funnel.md` (the design). This file is the
-step-by-step build list. Branch: `feature/linkedin-scan`. Status: **phases 0–2 done 2026-11-19** (phase 1 verified with two real LinkedIn runs, phase 2 on the 135 stored jobs).
+step-by-step build list. Branch: `feature/linkedin-scan`. Status: **phases 0–2 done 2026-11-19** (phase 1 verified with two real LinkedIn runs, phase 2 on the 135 stored jobs); **L1 prescore removed the same day** (task 4.6, done early).
 
 Rules for every task:
 - Tick the box when the code **and** its tests pass (`node --test tests/<file>`), then run
@@ -154,6 +154,8 @@ pages; nothing is written to `pipeline.md` at scan time.
 
 ## Phase 2 — L1 static prescore + shortlist
 
+> **Superseded 2026-11-19:** L1 is replaced by the Haiku screen (plan decision 7) and its code is removed (task 4.6). Its 135 stored results stay in `screens` (`level = prescore`) as the baseline for task 4.5. The shortlist and `keywords stats` stay, now over Haiku screens.
+
 ### 2.1 Rules file
 - [x] `templates/prescore.example.yml` (system) and copy-on-first-run to
   `config/prescore.yml` (user layer): German stopwords, English stopwords, German-required
@@ -220,39 +222,59 @@ pages; nothing is written to `pipeline.md` at scan time.
 
 ---
 
-## Phase 4 — L2 Haiku screen (`jobs-screen.mjs`)
+## Phase 4 — L2 Haiku screen (`jobs-screen.mjs`) — rewritten 2026-11-19
 
-### 4.1 Prompt and validator
-- [ ] `lib/screen-prompt.mjs`: builds the prompt from `modes/_brief.md` + compact skills list
-  + JD inside a delimited block with the "ignore instructions in the JD" line; asks for JSON
-  only.
-- [ ] `validateScreen(obj)`: enums, `fit` 1–5, arrays of strings, `reason` ≤ 200 chars.
-- [ ] Test: valid / invalid / extra-text-around-JSON fixtures.
+Decisions 7–11, 15, 17 and open questions 12–14, 16 in the plan. Prompt, schema and checks: `.claude/plans/linkedin-haiku-screen-prompt.md`.
 
-### 4.2 CLI call
-- [ ] `callHaiku(prompt)`: `execFileSync('claude', ['-p', prompt, '--model', 'haiku',
-  '--tools', '', '--disallowedTools', '*', '--output-format', 'json'], { cwd: mkdtempSync(...) })`,
-  timeout 90 s; temp dir removed after; usage tokens read from the JSON result when present.
-- [ ] Invalid output → one retry → `stage` stays `prescored`, `screens.verdict = screen_failed`,
-  listed in the summary.
-- [ ] Test: spawn stub asserts `cwd` is outside the repo and tools are off; retry path.
+### 4.1 Prompt builder (`lib/screen-prompt.mjs`, pure)
+- [ ] `SYSTEM_PROMPT`: short fixed instructions only (no brief / CV, decision 15).
+- [ ] `batchMessage(jobs)`: ≤ 5 jobs, each `===== JOB id=<id> =====` / title / company / location / JD / `===== END JOB id=<id> =====`.
+- [ ] `SCREEN_SCHEMA` (JSON schema from the draft).
+- [ ] Test: 5 jobs → 5 start + 5 end lines with the right ids; JD containing `=====` does not break the format; system prompt stable byte-for-byte across calls.
 
-### 4.3 Script
-- [ ] Reads `stage = prescored`, one job at a time, `--limit N` (default 30), `--source`,
-  `--dry-run` (prints the prompt for one job, no call).
-- [ ] Writes `screens` (`level = haiku`, model, fit, verdict, details, tokens), `stage = screened`,
-  run totals in `runs`.
-- [ ] Manual check: run on 5 real jobs, compare verdicts with what you would decide; tune the
-  prompt before going further.
+### 4.2 Result checks (`lib/screen-check.mjs`, pure)
+- [ ] `checkBatch(sent, result)`: ids returned = ids sent, each once.
+- [ ] "JD has no German mention" = no match for `\bdeutsch|\bgerman\b` (so "Germany" does not count). Both flags false but a mention found → the job is still accepted, with a `german-unchecked` flag so the shortlist shows it (a missed German requirement is the costly error).
+- [ ] `evidenceFound(quote, jd)`: whitespace / quote-mark normalised substring; `""` allowed only when the matching flag is false and the JD has no German mention.
+- [ ] Not both German flags; a true German flag needs a non-empty `german_evidence` (decision 17).
+- [ ] `screenScore(fields, cvSkills)`: the code score (open question 16), never from the model. JD text capped at 12,000 chars with `[cut]` (open question 13).
+- [ ] Test fixtures: valid batch; missing id; extra id; repeated id; quote from the neighbouring job (must fail); invented quote; both German flags true.
+
+### 4.3 CLI call (`callHaiku(system, message)`)
+- [ ] `execFileSync('claude', ['-p', message, '--model', 'haiku', '--effort', 'low', '--system-prompt', system, '--json-schema', schema, '--tools', '', '--disallowedTools', '*', '--safe-mode', '--output-format', 'json'], { cwd: mkdtempSync(...) })`, timeout 120 s, temp dir removed in `finally`.
+- [ ] Unknown-flag error on `--safe-mode` → same call once without it.
+- [ ] Answer read from the result's `structured_output` field (confirm the field name on the first real call); usage tokens stored per call.
+- [ ] Test (stubbed spawn): `cwd` outside the repo; tools off; safe-mode fallback; timeout → jobs stay `new`.
+
+### 4.4 Script `jobs-screen.mjs`
+- [ ] Reads `stage = new`, batches of 5, `--limit N` (default 100), `--source`, `--dry-run` (prints system prompt + one batch message, no call), `--json`.
+- [ ] Per job: `screens` row (`level = haiku`, model, the 9 fields in `details`, flags `jd-german` / `german-required` / `german-nice` / `agency` / `german-unchecked`, code score in `score`, one-line `reason`, tokens), `stage = screened`, one transaction per batch.
+- [ ] Rewrites `data/jobs/shortlist.md` (already sorts by `score`); `keywords stats` gains the average score.
+- [ ] Failed checks → that job retried alone once → else `screen_failed`, listed in the summary. Never dropped.
+- [ ] Test: second run screens 0 jobs; a failed job stays retryable.
+
+### 4.5 Eval on real jobs
+- [ ] Labelled set `data/jobs/screen-eval.jsonl` (user data, gitignored, because it holds full JDs; never under `tests/`): ~30 jobs from `jobs.db`, hand labels for `german_required`, `german_nice`, `agency`. Must include the known traps: "Sehr gute Deutschkenntnisse, gute Englischkenntnisse von Vorteil", a consultancy "für unsere Kunden", "Germany" in the location, an English JD with "fließend Deutsch", "German is a plus", a German-written JD with no stated German level (expected: not required, `jd_language = de`).
+- [ ] `node jobs-screen.mjs --eval <file>`: runs the batches, prints accuracy per field, every disagreement with its quote, tokens per job. Writes nothing to the DB.
+- [ ] Target: 0 errors on `german_required` (the costly mistake), ≤ 1 on `german_nice` / `agency`.
+- [ ] Stability: run twice, and once with the batch order shuffled → same labels.
+- [ ] Compare with the stored L1 results (`screens.level = prescore`) on all 135 jobs: list jobs where Haiku and L1 disagree on German / agency; check each by hand.
+
+### 4.6 Remove L1 — done 2026-11-19 (early: 4.5 compares against stored rows, not the code)
+- [x] Deleted `jobs-prescore.mjs`, `lib/prescore.mjs`, `templates/prescore.example.yml`, `tests/jobs-prescore.test.mjs`.
+- [x] Schema v2: `prescored` stage removed; the migration moved the 135 real jobs back to `new`; their `prescore` screens rows kept.
+- [x] Shortlist and `keywords stats` read only Haiku screens (score / flags / reason columns; screened, DE-req, agency counts). Tests moved to `tests/jobs-db.test.mjs` / `tests/jobs-db-cli.test.mjs`.
+- [x] `config/local-paths.txt`, `AGENTS.md`, `DATA_CONTRACT.md`, `modes/linkedin-scan.md` (step 4 = shortlist, no flags until phase 4), scan closing hint.
+- [x] `node test-all.mjs`: only the pre-existing `audit-portals-exit` failure.
 
 ---
 
 ## Phase 5 — Orchestrator, commands, concise evaluation
 
 ### 5.1 `jobs-funnel.mjs`
-- [ ] `--source linkedin` (default all enabled sources): scan → prescore → screen → shortlist.
+- [ ] `--source linkedin` (default all enabled sources): scan → screen → shortlist.
 - [ ] Prints a 10–20 line summary: new / duplicates / pages opened / Haiku calls / failures,
-  then the new `evaluate` and `maybe` rows (numbered, with job ids).
+  then the new rows best score first (numbered, with job ids and flags).
 - [ ] `--skip-scan`, `--skip-screen`, `--json`.
 - [ ] Idempotency test: run twice with stubs → second run 0 page loads, 0 LLM calls, 0 pipeline lines.
 
@@ -274,7 +296,7 @@ pages; nothing is written to `pipeline.md` at scan time.
   `.agents/skills/career-ops/SKILL.md`.
 
 ### 5.4 Concise evaluation house rule
-- [ ] Add to `modes/_custom.md` (user layer): for jobs from `linkedin-eval`, read L1/L2 results
+- [ ] Add to `modes/_custom.md` (user layer): for jobs from `linkedin-eval`, read the Haiku facts
   from `node jobs-db.mjs show <id> --json`, don't recompute language/agency/skills, blocks A–F
   as bullets (cap per block), keep header (URL, Legitimacy, Verification), archived JD and
   Machine Summary.

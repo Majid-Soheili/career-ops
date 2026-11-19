@@ -1,7 +1,8 @@
 # Plan: low-token job funnel (static → light LLM → concise eval), LinkedIn first
 
-Status: **steps 1–2 implemented 2026-11-19** (see the task list); steps 3–6 not started. Branch: `feature/linkedin-scan`. Written 2026-11-18; storage switched to SQLite the same day.
-Step-by-step build list: `.claude/plans/linkedin-static-funnel-tasks.md`.
+Status: **steps 1–2 implemented 2026-11-19** (see the task list); L1 code removed the same day; steps 3–6 not started. Branch: `feature/linkedin-scan`. Written 2026-11-18; storage switched to SQLite the same day.
+**2026-11-19: L1 static prescore dropped and its code removed** — Haiku (L2) reads every content fact from the posting; ranking is computed in code from those facts (decisions 7, 15; open question 16).
+Step-by-step build list: `.claude/plans/linkedin-static-funnel-tasks.md`. Haiku prompt draft: `.claude/plans/linkedin-haiku-screen-prompt.md`.
 
 ## Problem
 
@@ -25,8 +26,9 @@ The token burn is downstream:
 
 ```
  L0  scan-linkedin.mjs        static Playwright     0 tokens      → data/jobs/jobs.db (entry DB + dedup)
- L1  jobs-prescore.mjs        static rules          0 tokens      → flags + rule score
- L2  jobs-screen.mjs          Haiku via `claude -p` small         → language, skill fit, verdict
+ L1  (removed 2026-11-19; was static rules — see L1 section)
+ L2  jobs-screen.mjs          Haiku via `claude -p` small         → facts: language, German, agency, seniority, must-have skills
+                                                                  (score computed in code from these facts)
  L3  oferta (concise)         main agent            only on request → report + tracker
      ↑ only jobs promoted here are written to data/pipeline.md
 ```
@@ -46,8 +48,8 @@ Keywords and locations are rows in `jobs.db` (tables `keywords`, `locations`, `k
 - **Per platform**: a keyword can apply to all sources (`source = NULL`) or to one.
 - **Keyword performance is measurable**: every search records cards, new jobs and duplicates
   per keyword, and `job_keywords` links each job to the keyword(s) that found it. So
-  `jobs-db.mjs keywords stats` shows, per keyword, how many of its jobs reached Haiku
-  `evaluate`, their average fit, and how many were German-required or agency. Keywords that
+  `jobs-db.mjs keywords stats` shows, per keyword, how many of its jobs were screened,
+  their average score, and how many were German-required or agency. Keywords that
   only bring noise can be disabled with evidence, and each one disabled saves LinkedIn
   page loads on every future run.
 - **Enable/disable without deleting**: history and stats stay.
@@ -79,12 +81,12 @@ with a message telling the user to run `keywords seed` or `keywords add`.
 ### JD database = the entry point (static code, 0 tokens)
 
 Every fetched JD lives in **one SQLite database**, `data/jobs/jobs.db`. It is the only
-entrance to the funnel: nothing reaches prescore, the Haiku screen or evaluation unless it has
+entrance to the funnel: nothing reaches the Haiku screen or evaluation unless it has
 a row here, and every level reads from and writes back to it. All of it is plain Node code.
 
 **Multi-platform from day 1.** LinkedIn is the first source, but every job carries a `source`
 (`linkedin`, later `stepstone`, `indeed`, `xing`, `greenhouse`/`lever`/`ashby` from `scan.mjs`,
-`manual`, …). So the DB, the dedup, prescore, the Haiku screen and the shortlist are all
+`manual`, …). So the DB, the dedup, the Haiku screen and the shortlist are all
 platform-neutral; a new platform only needs a scanner adapter (see "Source adapters").
 
 #### Why SQLite
@@ -127,7 +129,7 @@ CREATE TABLE jobs (
   first_seen    TEXT NOT NULL, last_seen TEXT NOT NULL,
   live          TEXT,                      -- active | expired | uncertain
   live_checked_at TEXT,
-  stage         TEXT NOT NULL,             -- new | duplicate | prescored | screened | evaluated | skipped
+  stage         TEXT NOT NULL,             -- new | duplicate | screened | evaluated | skipped  (prescored removed, schema v2)
   dup_of        INTEGER REFERENCES jobs(id),
   dup_reason    TEXT,                      -- id | company+title+date
   skip_reason   TEXT,                      -- expired | the user's reason (stage = skipped)
@@ -146,12 +148,12 @@ CREATE TABLE jd (
   fetched_at TEXT NOT NULL
 );
 
-CREATE TABLE screens (                   -- every L1 / L2 result, history kept
+CREATE TABLE screens (                   -- every screen result, history kept
   id INTEGER PRIMARY KEY, job_id INTEGER NOT NULL REFERENCES jobs(id),
-  level TEXT NOT NULL,                   -- prescore | haiku
+  level TEXT NOT NULL,                   -- haiku  (old prescore rows kept as the eval baseline)
   model TEXT, score REAL, verdict TEXT, reason TEXT,
   flags TEXT,                            -- JSON array
-  details TEXT,                          -- JSON: language, german_required, matched, missing, skill_cov…
+  details TEXT,                          -- JSON: the 9 Haiku fields + score inputs (matched / total skills)
   input_tokens INTEGER, output_tokens INTEGER, cost_usd REAL,
   created_at TEXT NOT NULL
 );
@@ -203,8 +205,8 @@ CREATE TABLE job_keywords (              -- which search found which job (many-t
 );
 ```
 `keywords stats` joins `keyword_runs`, `job_keywords` and `latest_screen` to show per keyword:
-searches, cards, new jobs, duplicate %, jobs reaching `evaluate`, average Haiku fit.
-The latest prescore / Haiku result per job is a view (`latest_screen`) over `screens`.
+searches, cards, new jobs, duplicates, jobs screened, German-required, agency (average score once phase 4 adds it).
+The latest Haiku result per job is a view (`latest_screen`) over `screens`.
 
 #### Duplicate check (simple, static)
 Run on each search-result card **before the job page is opened** (the card already has
@@ -269,15 +271,15 @@ the DB:
 - **`jobs.db` is authoritative** for stage and dedup of every job it holds. The admission
   gate's seen check (above) stays as a cheap pre-filter, and `scan-history.tsv` is still
   appended so `scan.mjs`, `stats.mjs` and the gate keep working.
-- **`data/pipeline.md` is written only at promotion to L3** (Haiku verdict `evaluate`, or
-  `node jobs-db.mjs promote <id>` by the user), never at scan time. Otherwise a later
+- **`data/pipeline.md` is written only at promotion to L3** (`node jobs-db.mjs promote <id>`,
+  for jobs the user picks), never at scan time. Otherwise a later
   `/career-ops pipeline` run would fully evaluate every scanned job and bring the token burn
   back. The promoted line keeps the existing `jd local:jds/linkedin-{id}.md` note.
 - `jds/linkedin-{id}.md` is written from the `jd` table at the same moment (promotion),
   because `oferta` and the report's JD archive read files.
 
 #### CLI (`jobs-db.mjs`, all static)
-`stats [--source S]` · `shortlist [--min-fit N] [--source S]` · `show <id>` · `promote <id>` ·
+`stats [--source S]` · `shortlist [--min-score N] [--new] [--source S]` · `show <id>` · `promote <id>` ·
 `skip <id> --reason …` · `export --tsv [--source S]` · `mark-evaluated <id> --report N --score X`.
 
 ---
@@ -303,25 +305,17 @@ Idempotency test: run the funnel twice in a row → second run makes 0 job-page 
 
 ---
 
-## L1 — Static prescore (`jobs-prescore.mjs`, 0 tokens)
+## L1 — Static prescore — REMOVED 2026-11-19
 
-Rules read from a user-layer file `config/prescore.yml` (so tuning is not a code change):
-
-- **JD language**: cheap stopword ratio (de vs en, e.g. "und, die, der, wir, für, mit, Sie,
-  Erfahrung" vs "the, and, you, with, our"). No dependency needed. → `jd-german`.
-- **German requirement**: regex list ("fließend Deutsch", "verhandlungssicher",
-  "sehr gute Deutschkenntnisse", "German (C1|C2|native|fluent)", "fluent German") →
-  `german-required` vs `german-nice` ("German is a plus").
-- **Agency**: company in a known-agency list + phrases ("our client", "unser Kunde",
-  "on behalf of") → `agency`.
-- **Skill overlap**: reuse `extractJdSkills()` from `jd-skill-gap.mjs` against `cv.md` →
-  coverage % + top missing skills.
-- **Mismatch keywords** (configurable): Terraform, GKE, Copilot Studio, SAP, … → `off-target`.
-- **Signals**: workplace, applicants, age.
-- Output: a `screens` row (`level = prescore`, score 0–5, flags, details), stage → `prescored`.
-- **Flag only (decided)**: German-required, agency and off-target jobs are flagged, never
-  dropped. They still go to the Haiku screen and appear in the shortlist with their flags,
-  so the user decides.
+Built in phase 2, then dropped (decision 7): the regex rules misread German ("von Vorteil"
+scope, "Germany", a consultancy's "für unsere Kunden"), and every fix was another special case.
+Haiku reads the sentence instead.
+- Kept static (not judgments): duplicate check, admission gate (seen / title / location),
+  both before a page is opened.
+- Removed: `jobs-prescore.mjs`, `lib/prescore.mjs`, `templates/prescore.example.yml`, their
+  tests, the `prescored` stage (schema v2 moves those jobs back to `new`).
+- Kept as data: the 135 `screens` rows with `level = prescore` stay in `jobs.db`; task 4.5
+  compares Haiku against them. The code is in git history (commit `8a60d3d`) if ever needed.
 
 ---
 
@@ -329,45 +323,33 @@ Rules read from a user-layer file `config/prescore.yml` (so tuning is not a code
 
 ### Why Haiku 5.5
 `claude-haiku-5-5`: **$0.10 / 1M input, $0.50 / 1M output** (prompts ≤100K tokens). Cheapest
-current Claude model; fully adequate for language detection + requirement extraction + a
-fit verdict against a short profile.
+current Claude model; fully adequate for language detection and requirement extraction.
 
-### Cost estimate per job
-- Prefix: instructions + `modes/_brief.md` (+ compact skills list) ≈ 1.5–2K tokens.
-- JD (cleaned, boilerplate stripped) ≈ 1–2K tokens.
-- Output: Haiku 5.5 reasons by default (effort `low` reduces, does not remove it), so output
-  incl. thinking ≈ 500–1,000 tokens, not just the ~200-token JSON.
-- ≈ 3.5K in + ~1K out ≈ $0.001 per job at API prices. **Decided: it runs through the
-  `claude` command on the user's existing subscription**, so there is no separate bill; it
-  counts toward the subscription's usage like any other request, at Haiku's small size.
-  The script logs per-call usage in `screens` when the CLI reports it.
-- For comparison, one full `oferta` run on the main model is roughly 100–1000× that.
+### Measured fixed cost per `claude -p` call (2026-11-19, Haiku, temp dir outside repo, tools off)
+| Flags | Fixed tokens / call |
+|---|---|
+| temp dir only | 6,441 |
+| + `--safe-mode` (drops user plugins / skills / MCP) | 3,447 |
+| + `--safe-mode` + `--system-prompt` (replaces Claude Code's own prompt) | 1,005 |
 
-### Call design (decided: Claude Code CLI, no API key, no new dependency)
-- One call per job: `claude -p "<prompt>" --model haiku --tools "" --disallowedTools "*"
-  --output-format json`, spawned with `execFileSync` like `rank-pipeline.mjs` `callCli()`.
-- **`cwd` = a fresh temp dir** (`mkdtempSync`), never the repo: inside the repo `claude -p`
-  loads `CLAUDE.md` → `AGENTS.md` (103 KB ≈ 25K tokens) on every call, which would cost more
-  than the screen saves. A test asserts the spawn `cwd` is outside the repo.
-- Tools off, so the model can only answer; it cannot read files or run anything.
-- Sequential, one job at a time, timeout per call; `--limit N` cap per run.
-- The prompt asks for JSON only in the schema below; the script parses and validates it.
-  Invalid output → one retry, then the job is marked `screen_failed` and listed in the summary
-  (never silently passed or dropped).
-- Schema:
-  ```json
-  { "jd_language": "en|de|other",
-    "german_required": "none|nice|required|unclear",
-    "seniority": "junior|mid|senior|lead|unclear",
-    "must_have_skills": ["..."], "matched": ["..."], "missing": ["..."],
-    "fit": 1-5, "verdict": "evaluate|maybe|skip", "reason": "one line" }
-  ```
-- Only jobs with stage `prescored` (flagged jobs included: flags inform, never block);
-  each result is a `screens` row (`level = haiku`), run totals go to `runs`.
-- JD text is untrusted input: passed as data inside a delimited block; the prompt says to
-  ignore instructions inside it; tools are off and the output is validated JSON, so injected
-  text cannot trigger actions.
+With all three, fixed cost is small; the JD text itself dominates. 100 jobs in 20 calls of 5 ≈ 200–230K tokens.
+`--bare` not usable: needs an API key.
+
+### Call design (decided: Claude Code CLI on the user's subscription, no API key, no new dependency)
+Full prompt, schema and checks: `linkedin-haiku-screen-prompt.md`.
+- **5 jobs per call.** Each job wrapped in `===== JOB id=<jobs.id> =====` … `===== END JOB id=<jobs.id> =====`.
+- Flags: `--model haiku --effort low --system-prompt <short instructions> --json-schema <schema> --tools "" --disallowedTools "*" --safe-mode --output-format json`; temp-dir `cwd`.
+- `--safe-mode` rejected → retry once without it.
+- **No brief / CV sent** (decision 15): Haiku only extracts facts from the posting.
+- Per job out (9 fields): `id`, `jd_language`, `german_required` (bool), `german_nice` (bool), `german_evidence` (verbatim quote), `agency`, `agency_evidence`, `seniority`, `must_have_skills`.
+- No fit / verdict / matched / missing from the model. The score is computed in code from these fields (open question 16).
+- Code checks (model never trusted): ids sent = ids returned; each evidence quote found in **that job's** JD (catches invented quotes and quotes from the neighbouring job); not both German flags; a true German flag has a quote. A failing job is retried alone, then `screen_failed` (stays at `new`, listed in the summary, never dropped).
+- Reads `stage = new`; writes one `screens` row per job (`level = haiku`, the 9 fields in `details`, flags `jd-german` / `german-required` / `german-nice` / `agency`, the code score, tokens), stage → `screened`.
+- **`cwd` = a fresh temp dir** (`mkdtempSync`), never the repo: inside the repo `claude -p` loads `CLAUDE.md` → `AGENTS.md` (≈ 25K tokens) on every call. A test asserts the spawn `cwd` is outside the repo.
+- Tools off, so the model can only answer. JD text is untrusted: passed as data between the separator lines, the system prompt says to ignore instructions inside it, and the output is schema-checked JSON, so injected text cannot trigger actions.
 - Not used (decided against): Anthropic API key, `@anthropic-ai/sdk`, Batch API.
+
+
 
 ---
 
@@ -376,11 +358,10 @@ fit verdict against a short profile.
 **Never automatic** (decided). A full evaluation runs only when the user asks, either by
 answering yes after a scan or by running the evaluation command (see "Commands" below).
 
-- Input: jobs promoted from the DB (Haiku `verdict = evaluate`, or user-picked via
-  `node jobs-db.mjs promote <id>`). Promotion writes the `data/pipeline.md` line and the
+- Input: jobs the user picked, promoted with `node jobs-db.mjs promote <id>`. Promotion writes the `data/pipeline.md` line and the
   `jds/linkedin-{id}.md` file; nothing else reaches `pipeline.md`.
-- **Concise variant**: pass the L1/L2 results into the evaluation so the agent does not
-  recompute language/agency/skill matching. Report keeps the required parts
+- **Concise variant**: pass the L2 facts (language, German, agency, must-have skills) into the
+  evaluation so the agent does not recompute them. Report keeps the required parts
   (header with URL + Legitimacy + Verification, archived JD, Machine Summary) but blocks
   A–F are shortened (bullet form, cap per block). Implemented as a house rule in
   `modes/_custom.md` (user layer), not by editing `oferta.md`.
@@ -395,9 +376,11 @@ answering yes after a scan or by running the evaluation command (see "Commands" 
 
 ## Shortlist output
 
-`data/jobs/shortlist.md`, generated from a SQL query after each run (non-duplicate, not evaluated/skipped), sorted by L2 fit then L1 score:
+`data/jobs/shortlist.md`, generated from a SQL query after each run (non-duplicate, not evaluated/skipped), sorted by the code score (unscreened jobs last):
 
-| # | Company | Role | Location | L1 | Flags | Skill cov. | L2 fit | Verdict | Reason | Stage | Link |
+| # | ID | Company | Role | Location | Score | Flags | Reason | Stage | Link |
+
+Implemented that way 2026-11-19; until phase 4 the Score / Flags columns are empty.
 
 Jobs whose `first_seen` is after the previous run (`runs` table) are marked 🆕, so a daily run shows only what changed.
 
@@ -407,10 +390,10 @@ Jobs whose `first_seen` is after the previous run (`runs` table) are marked 🆕
 
 ### 1. `/career-ops linkedin-scan` — scan and screen, no full evaluation
 Mode file `modes/linkedin-scan.md` (rewritten). The agent:
-1. runs `node jobs-funnel.mjs --source linkedin` (L0 scan → L1 prescore → L2 Haiku screen →
-   shortlist; all scripted, the agent reads only its 10–20 line summary);
-2. shows the new potential positions as a short table (company | role | location | fit |
-   flags | one-line reason), e.g. "12 potential positions (verdict `evaluate`), 5 `maybe`";
+1. runs `node jobs-funnel.mjs --source linkedin` (L0 scan → L2 Haiku screen → shortlist; all
+   scripted, the agent reads only its 10–20 line summary);
+2. shows the new potential positions as a short table (company | role | location | score |
+   flags), e.g. "12 potential positions, 4 of them German-required";
 3. **asks**: "We have 12 potential positions. Evaluate them fully now? (all / pick numbers /
    no)". Nothing else happens without an answer.
    - **all** or **numbers** → the agent promotes those jobs and continues exactly as command 2.
@@ -440,27 +423,26 @@ A schedule (if the user ever sets one) may only run command 1's static part
 
 | File                         | Change                                                                                                                                                                                                                                                                                                                                      |
 |------------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `config/prescore.yml`        | new, user layer (regexes, agency list, mismatch words; flags only, no drop)                                                                                                                                                                                                                                                                 |
 | `lib/linkedin-search.mjs`    | keywords and locations read from the DB; profile/portals derivation kept only for `keywords seed`                                                                                                                                                                                                                                          |
 | `lib/jobs-db.mjs`            | new: open DB via `node:sqlite` (loader shared with `tracker.mjs`), schema + `user_version` migrations, normalizers, `sources` / `keywords` / `locations` / `keyword_runs` / `job_keywords` tables, dedup lookup (company + title within the past month, any source)                                                          |
 | `jobs-db.mjs`                | new CLI (`--source` filter on stats/shortlist/export): `stats`, `shortlist`, `show`, `promote`, `skip`, `export --tsv`, `mark-evaluated`, `keywords list/add/enable/disable/remove/stats/seed/import/export`, `locations list/add/disable`                                                                                       |
 | `scan-linkedin.mjs`          | refactor into the source-adapter shape (`search` / `readJob`); dedup each card against the DB before opening the page; insert job + JD + live verdict; record the run; **stop writing `pipeline.md` at scan time**                                                                                                                          |
-| `jobs-prescore.mjs`          | new, L1                                                                                                                                                                                                                                                                                                                                     |
-| `jobs-screen.mjs`            | new, L2 (Haiku via `claude -p --model haiku`, tools off, temp-dir `cwd`, JSON validation + one retry, `--limit`)                                                                                                                                                                                                                           |
+| `jobs-prescore.mjs`, `lib/prescore.mjs`, `templates/prescore.example.yml` | built in phase 2, **removed 2026-11-19** (decision 7) |
+| `jobs-screen.mjs`            | new, L2 (Haiku via `claude -p --model haiku`, 5 jobs per call, own system prompt, `--json-schema`, `--safe-mode`, tools off, temp-dir `cwd`, evidence check + retry alone, score computed in code, `--limit`)                                                                                                                                                                                                                           |
 | `jobs-funnel.mjs`            | new, L0→L2 orchestrator + shortlist + summary                                                                                                                                                                                                                                                                                               |
 | `modes/linkedin-scan.md`     | rewritten: run the funnel, show potential positions, ask before any full evaluation; 48 h liveness reuse; fresh `--check` for apply                                                                                                                                                                                                       |
 | `modes/linkedin-eval.md`     | new: full evaluation only for positions the user picks, one at a time, `mark-evaluated`, checklist, `merge-tracker`                                                                                                                                                                                                                        |
 | `.claude/skills/career-ops/SKILL.md`, `.agents/skills/career-ops/SKILL.md` | add `linkedin-eval` to the argument hint, routing table and command list                                                                                                                                                                                                                     |
 | `modes/_custom.md`           | concise-evaluation house rule (user layer)                                                                                                                                                                                                                                                                                                  |
-| `tests/`                     | language/German/agency regex fixtures, in-memory DB (`:memory:`) for dedup by company+title within 30 days (inside / outside the month, missing dates, different platforms), empty start (no jobs imported; `last_run_at` seeded from `last-run.json`; last week's URLs skipped by the gate), keyword seed idempotency + case-insensitive uniqueness + disabled keywords not searched + scan refuses with no enabled keyword, stage idempotency, scan writes nothing to `pipeline.md`, the Haiku `claude -p` call spawns outside the repo with tools off, invalid JSON → retry → `screen_failed`, `linkedin-scan` never evaluates without a yes, schema validation of L2 output |
+| `tests/`                     | in-memory DB (`:memory:`) for dedup by company+title within 30 days (inside / outside the month, missing dates, different platforms), empty start (no jobs imported; `last_run_at` seeded from `last-run.json`; last week's URLs skipped by the gate), keyword seed idempotency + case-insensitive uniqueness + disabled keywords not searched + scan refuses with no enabled keyword, stage idempotency, scan writes nothing to `pipeline.md`, the Haiku `claude -p` call spawns outside the repo with tools off, batch id / evidence-quote checks → retry alone → `screen_failed`, `linkedin-scan` never evaluates without a yes; labelled-set eval for German / agency (task 4.5) |
 
 ## Implementation order
 
 1. `jobs.db` schema with `source` + `sources` table + simple dedup (company + title within the past month, any platform) + empty start (`last_run_at` seeded from `last-run.json`) + stage tracking + `keywords` / `locations` tables with `keywords seed` and the keyword CLI + scan stops writing `pipeline.md` (promotion only) (gives "no repeated work" immediately).
-2. L1 prescore + shortlist + `promote` (biggest token saving, zero cost); `keywords stats`
-   once screens exist.
+2. Shortlist + `promote` + `keywords stats` (done). The L1 prescore built here was removed
+   the same day (decision 7).
 3. 48 h liveness reuse rule for evaluation + fresh check for apply.
-4. L2 Haiku screen through the `claude` command.
+4. L2 Haiku screen through the `claude` command (5 jobs per call), code score, eval against a labelled set.
 5. `jobs-funnel.mjs` + rewritten `linkedin-scan` mode (scan → screen → ask) + new
    `linkedin-eval` mode + concise L3 house rule.
 6. Later: more source adapters (`sources/stepstone.mjs` …), mirror `scan.mjs` ATS results into the DB.
@@ -475,6 +457,19 @@ Decided 2026-11-18:
 4. Duplicates: same company + title already in the DB from the past month, any platform.
 5. The DB starts empty: last week's 93 positions are not imported (the date window and the admission gate keep them out).
 
-Still open:
-6. `jobs.db` location: `data/jobs/jobs.db` (gitignored user data) assumed unless changed.
-7. Next platform after LinkedIn (StepStone? Indeed? XING?) — only affects the order of later adapters.
+Decided 2026-11-19:
+7. L1 static prescore dropped and its code removed; Haiku extracts every content fact (language, German, agency, seniority, must-have skills). Dedup and the admission gate stay static. The 135 stored L1 results stay in `screens` as the eval baseline.
+8. Haiku batch = 5 jobs per call, id = `jobs.id`, start/end separator lines per job.
+9. Per job: German required yes/no, German a plus yes/no, verbatim evidence quote from that job's text.
+10. Call flags: temp dir + `--safe-mode` + own `--system-prompt` + `--json-schema` + `--effort low`; still no API key.
+11. L1 code removed now, not after the eval: the eval compares against the stored L1 rows, so it does not need the code (git history keeps it).
+15. Prompt slimmed: no brief / CV sent; output only the 9 extraction fields; no fit, verdict or skill matching from Haiku.
+17. `german_required` = explicit level stated only (fluent / very good / business / C1 / C2 / native). A posting written in German with no stated level is **not** required; it shows as `jd_language = de`, a separate fact. A true German flag needs a non-empty quote.
+
+Still open (recommendation in brackets):
+6. `jobs.db` location: `data/jobs/jobs.db` (gitignored user data) assumed unless changed. [keep]
+12. Off-target jobs (Terraform / SAP heavy): a separate `off_target` field, or only the score? [only the score: off-target must-have skills are not in the CV, so they already lower it]
+13. Very long JDs: cap the text sent or send whole? [cap at 12,000 chars, marked `[cut]`; German / agency statements sit early or in the requirements block, and a cut quote still passes the evidence check]
+14. Default jobs per run (`--limit`)? [100 = 20 calls]
+16. Score without a model fit? [in code, 0–5: `1 + 4 × (matched + 1) / (total + 2)` where total = `must_have_skills` and matched = those also in `extractSkills(cv.md)` (both through the `skill-extract.mjs` vocabulary, so "LLMs" and "LLM" match); minus 1.5 for `german_required`, minus 1.0 for `agency`; `german_nice` and `jd_language = de` shown as flags only]
+18. Next platform after LinkedIn (StepStone? Indeed? XING?) — only affects the order of later adapters.
