@@ -265,9 +265,9 @@ async function cmdKeywords(sub, pos, flags, { db }) {
       }
       const rows = keywordStats(db, { sinceIso });
       if (flags.json) { out(JSON.stringify(rows, null, 2)); return 0; }
-      out('  id  on   searches  cards  new  dup  filtered | jobs  screened  DE-req  agency  keyword');
+      out('  id  on   searches  cards  new  dup  filtered | jobs  screened  avg  DE-req  agency  keyword');
       for (const k of rows) {
-        out(`${String(k.id).padStart(4)}  ${k.enabled ? 'on ' : 'off'}  ${String(k.searches).padStart(8)}  ${String(k.cards).padStart(5)}  ${String(k.newJobs).padStart(3)}  ${String(k.duplicates).padStart(3)}  ${String(k.filtered).padStart(8)} | ${String(k.jobs).padStart(4)}  ${String(k.screened).padStart(8)}  ${String(k.germanRequired).padStart(6)}  ${String(k.agency).padStart(6)}  ${k.keyword}`);
+        out(`${String(k.id).padStart(4)}  ${k.enabled ? 'on ' : 'off'}  ${String(k.searches).padStart(8)}  ${String(k.cards).padStart(5)}  ${String(k.newJobs).padStart(3)}  ${String(k.duplicates).padStart(3)}  ${String(k.filtered).padStart(8)} | ${String(k.jobs).padStart(4)}  ${String(k.screened).padStart(8)}  ${String(k.avgScore ?? '—').padStart(3)}  ${String(k.germanRequired).padStart(6)}  ${String(k.agency).padStart(6)}  ${k.keyword}`);
       }
       out('\nnew = jobs this keyword found first; jobs = all jobs it found (also ones another keyword found first).');
       return 0;

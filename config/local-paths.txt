@@ -10,3 +10,7 @@ lib/jobs-db.mjs
 lib/jobs-scan.mjs
 lib/sqlite.mjs
 lib/shortlist.mjs
+jobs-screen.mjs
+lib/screen-prompt.mjs
+lib/screen-check.mjs
+lib/screen-call.mjs
