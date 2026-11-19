@@ -11,7 +11,7 @@ import { SYSTEM_PROMPT, SCREEN_SCHEMA, batchMessage, jdForPrompt, CUT_MARK, BATC
 import { checkBatch, evidenceFound, germanMention, screenScore, screenFlags, screenRow, cvProfile, skillInCv } from '../lib/screen-check.mjs';
 import { callHaiku, haikuArgs, parseResult, resetSafeModeProbe, ScreenCallError } from '../lib/screen-call.mjs';
 import { openJobsDb, insertJob, getJob, addKeyword, linkJobKeyword, keywordStats } from '../lib/jobs-db.mjs';
-import { runScreen, runEval, readLabels, compareWithL1, screenJobs } from '../jobs-screen.mjs';
+import { runScreen, runEval, readLabels, screenJobs } from '../jobs-screen.mjs';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const CV = cvProfile('## Skills\nPython, PyTorch, RAG, LLMs, FastAPI, Docker, AWS, LangGraph');
@@ -250,19 +250,6 @@ test('eval: accuracy per field and disagreements with the quote; writes nothing'
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM screens').get().n, 0);
   assert.equal(getJob(db, ids[0]).stage, 'new');
   assert.throws(() => readLabels('{"id":1,"german_required":"yes","german_nice":false,"agency":false}'), /true or false/);
-});
-
-test('compare with the stored L1 flags', async () => {
-  const { db, ids } = await dbWith([JD_DE_REQ, JD_NICE]);
-  for (const [id, flags] of [[ids[0], ['german-required']], [ids[1], ['german-required']]]) {
-    db.prepare(`INSERT INTO screens (job_id, level, score, flags, details, created_at) VALUES (?, 'prescore', 3, ?, '{"german":{"evidence":"old"}}', 'x')`).run(id, JSON.stringify(flags));
-  }
-  runScreen(db, { cv: CV, call: stubCall((id, jd) => (/advantage/.test(jd) ? fields({ id, german_nice: true, german_evidence: 'German is an advantage' }) : honest(id, jd))) });
-  const r = compareWithL1(db);
-  assert.equal(r.compared, 2);
-  assert.equal(r.counts['german-required'].same, 1);
-  assert.equal(r.counts['german-required'].onlyL1, 1);
-  assert.equal(r.diffs.find((d) => d.flag === 'german-required').haikuQuote, 'German is an advantage');
 });
 
 test('screenJobs never sends a job twice in one batch', () => {

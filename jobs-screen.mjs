@@ -19,7 +19,6 @@
  *   node jobs-screen.mjs --dry-run          # print the system prompt and one batch; no call
  *   node jobs-screen.mjs --eval data/jobs/screen-eval.jsonl [--shuffle]
  *                                           # accuracy against hand labels; writes nothing
- *   node jobs-screen.mjs --compare-l1       # Haiku vs the stored old L1 flags; no call
  *   node jobs-screen.mjs --rescore          # recompute score / flags from stored answers (cv.md, industry); no call
  *   node jobs-screen.mjs --json             # machine-readable summary
  */
@@ -39,11 +38,10 @@ export const DEFAULT_LIMIT = 100;
 /** Stop the run after this many failed calls in a row (CLI down, rate limit…). */
 export const MAX_CALL_ERRORS_IN_A_ROW = 3;
 
-const KNOWN_FLAGS = ['--limit', '--source', '--dry-run', '--json', '--eval', '--shuffle', '--compare-l1', '--rescore', '--help', '-h'];
+const KNOWN_FLAGS = ['--limit', '--source', '--dry-run', '--json', '--eval', '--shuffle', '--rescore', '--help', '-h'];
 const VALUE_FLAGS = ['--limit', '--source', '--eval'];
 const USAGE = `Usage: node jobs-screen.mjs [--limit N] [--source S] [--dry-run] [--json]
        node jobs-screen.mjs --eval <labels.jsonl> [--shuffle] [--json]
-       node jobs-screen.mjs --compare-l1 [--json]
        node jobs-screen.mjs --rescore [--json]   (recompute scores from stored answers; no call)
   Haiku reads every new job in data/jobs/jobs.db (5 per \`claude -p\` call, your own login);
   code checks the answers and computes the score. Default --limit ${DEFAULT_LIMIT}.`;
@@ -105,7 +103,9 @@ export function screenJobs(jobs, { call, cv, accept, fail, progress = () => {} }
         else retry.push({ job: j, problems: first.check.failed.get(j.id) });
       }
     }
-    progress(`batch ${i + 1}/${batches.length}: ${batch.length - retry.length} ok${retry.length ? `, ${retry.length} retried alone` : ''}`);
+    progress(first.error
+      ? `Call ${i + 1}/${batches.length}: failed (${first.error.slice(0, 80)}); trying each job alone`
+      : `Call ${i + 1}/${batches.length}: ${batch.length - retry.length}/${batch.length} screened${retry.length ? `, ${retry.length} retried alone` : ''}`);
     for (const { job, problems } of retry) {
       if (stats.aborted) break;
       const again = attempt([job]);
@@ -114,6 +114,7 @@ export function screenJobs(jobs, { call, cv, accept, fail, progress = () => {} }
       else fail(job, [...problems, ...again.check.failed.get(job.id).map((p) => `retry: ${p}`)], again.share);
     }
   }
+  if (stats.aborted) progress(`Stopped early: ${stats.aborted}`);
   stats.costUsd = Math.round(stats.costUsd * 1e6) / 1e6;
   return stats;
 }
@@ -252,37 +253,6 @@ export function runEval(db, labels, { cv, call = callHaiku, shuffle = false, pro
   };
 }
 
-// ── --compare-l1: Haiku vs the stored flags of the removed static prescore ──
-
-export function compareWithL1(db) {
-  const rows = db.prepare(`
-    SELECT j.id, j.company, j.title, h.flags AS h_flags, h.details AS h_details, p.flags AS p_flags, p.details AS p_details
-    FROM jobs j
-    JOIN latest_screen h ON h.job_id = j.id AND h.level = 'haiku' AND h.verdict IS NULL
-    JOIN latest_screen p ON p.job_id = j.id AND p.level = 'prescore'
-    ORDER BY j.id`).all();
-  const parse = (t, d) => { try { return JSON.parse(t); } catch { return d; } };
-  const checks = [['german-required', 'german'], ['german-nice', 'german'], ['agency', 'agency'], ['jd-german', null]];
-  const counts = Object.fromEntries(checks.map(([f]) => [f, { same: 0, onlyHaiku: 0, onlyL1: 0 }]));
-  const diffs = [];
-  for (const r of rows) {
-    const h = new Set(parse(r.h_flags, []));
-    const p = new Set(parse(r.p_flags, []));
-    const hd = parse(r.h_details, {});
-    const pd = parse(r.p_details, {});
-    for (const [flag, kind] of checks) {
-      if (h.has(flag) === p.has(flag)) { counts[flag].same++; continue; }
-      counts[flag][h.has(flag) ? 'onlyHaiku' : 'onlyL1']++;
-      diffs.push({
-        id: r.id, company: r.company, title: r.title, flag, haiku: h.has(flag), l1: p.has(flag),
-        haikuQuote: kind === 'german' ? hd.german_evidence : kind === 'agency' ? hd.agency_evidence : `jd_language=${hd.jd_language}`,
-        l1Quote: kind === 'german' ? pd.german?.evidence : kind === 'agency' ? pd.agency?.evidence : pd.language?.lang,
-      });
-    }
-  }
-  return { compared: rows.length, counts, diffs };
-}
-
 // ── CLI ──
 
 export function readCv(root) {
@@ -307,19 +277,6 @@ async function main(args) {
   const db = await openJobsDb({ path: process.env.CAREER_OPS_JOBS_DB || jobsDbPath(root), dataRoot: root });
   const progress = json ? () => {} : (m) => console.error(`  ${m}`);
   try {
-    if (hasFlag(args, '--compare-l1')) {
-      const r = compareWithL1(db);
-      if (json) { console.log(JSON.stringify(r, null, 2)); return 0; }
-      console.log(`Haiku vs stored L1 flags on ${r.compared} job(s)`);
-      for (const [f, c] of Object.entries(r.counts)) console.log(`  ${f.padEnd(16)} same ${c.same}, only Haiku ${c.onlyHaiku}, only L1 ${c.onlyL1}`);
-      for (const d of r.diffs) {
-        console.log(`\n#${d.id} ${d.company} | ${d.title} — ${d.flag}: Haiku ${d.haiku ? 'yes' : 'no'}, L1 ${d.l1 ? 'yes' : 'no'}`);
-        if (d.haikuQuote) console.log(`  Haiku: "${d.haikuQuote}"`);
-        if (d.l1Quote) console.log(`  L1:    "${d.l1Quote}"`);
-      }
-      return 0;
-    }
-
     const cv = readCv(root);
     if (!cv) {
       console.error('Error: cv.md not found in the data root; the score needs it.');

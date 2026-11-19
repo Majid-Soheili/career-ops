@@ -110,3 +110,25 @@ test('funnel: --skip-scan / --skip-screen, unknown source, failed scan reported'
   assert.match(renderSummary(s3), /⚠️ {2}linkedin scan exited 1:\n {4}No saved LinkedIn session/);
   db.close();
 });
+
+test('progress: step headers, and only the light scanner lines are shown', async () => {
+  const { scanProgressLine } = await import('../jobs-funnel.mjs');
+  assert.equal(scanProgressLine('  Search 3/12: "AI Engineer" in Germany'), 'Search 3/12: "AI Engineer" in Germany');
+  assert.equal(scanProgressLine('    → 25 card(s), 4 new to check'), '→ 25 card(s), 4 new to check');
+  assert.equal(scanProgressLine('    Job 2: Acme — AI Engineer: active'), 'Job 2: Acme — AI Engineer: active');
+  assert.equal(scanProgressLine('  LinkedIn: using the saved session.'), 'LinkedIn: using the saved session.');
+  assert.equal(scanProgressLine('Result cards:       120 (80 distinct jobs)'), null);
+  assert.equal(scanProgressLine(''), null);
+
+  const root = mkdtempSync(join(tmpdir(), 'career-ops-funnel-'));
+  const db = await openJobsDb({ path: jobsDbPath(root), dataRoot: root });
+  const lines = [];
+  const counter = { scans: 0, pages: 0, calls: 0 };
+  await runFunnel(db, root, { scan: fakeScanner(db, counter), call: fakeHaiku(counter), cv: cvProfile('Python'), now: () => T0, progress: (l) => lines.push(l) });
+  assert.match(lines[0], /^\[1\/3\] Scan linkedin — no model/);
+  assert.ok(lines.some((l) => /^\[2\/3\] Screen 2 new job\(s\) with Haiku — 5 per call, 1 call\(s\)/.test(l)), lines.join('\n'));
+  assert.ok(lines.some((l) => /^ {2}Call 1\/1: 2\/2 screened/.test(l)), lines.join('\n'));
+  assert.ok(lines.some((l) => /^\[3\/3\] Shortlist/.test(l)));
+  assert.match(lines.at(-1), /^Done \(\d+s\)$/);
+  db.close();
+});

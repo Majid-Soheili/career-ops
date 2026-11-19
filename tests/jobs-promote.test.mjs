@@ -1,7 +1,7 @@
 // Phase 3: the live check runs in `promote`, not in the evaluating agent.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, existsSync } from 'fs';
+import { mkdtempSync, readFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { openJobsDb, jobsDbPath, insertJob, getJob, liveCheckReusable, setLive, findJobByUrl } from '../lib/jobs-db.mjs';

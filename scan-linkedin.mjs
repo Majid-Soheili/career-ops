@@ -289,7 +289,6 @@ async function searchOne(page, { keyword, location, geoId, distanceKm, windowS, 
     const cards = await scrapeResultsPage(page);
     const fresh = cards.filter((c) => c.job_id && !found.has(c.job_id));
     for (const c of fresh) found.set(c.job_id, c);
-    console.log(`    page ${p + 1}: ${cards.length} cards, ${fresh.length} new (total so far ${found.size}/${total ?? '?'})`);
     if (fresh.length === 0 || cards.length < PAGE_SIZE || (total != null && found.size >= total)) { pages = p + 1; break; }
     pages = p + 1;
     await pause(3, 6);

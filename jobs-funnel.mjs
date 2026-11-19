@@ -27,6 +27,7 @@
 
 import { spawn } from 'child_process';
 import { createWriteStream, mkdirSync, readFileSync, writeFileSync } from 'fs';
+import { createInterface } from 'readline';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import { getCareerOpsRoot } from './path-resolver.mjs';
@@ -35,6 +36,7 @@ import { flagValue, hasFlag, validateFlags } from './lib/cli-flags.mjs';
 import { openJobsDb, jobsDbPath, shortlistRows } from './lib/jobs-db.mjs';
 import { writeShortlist, renderShortlist } from './lib/shortlist.mjs';
 import { runScreen, readCv, DEFAULT_LIMIT } from './jobs-screen.mjs';
+import { BATCH_SIZE } from './lib/screen-prompt.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 
@@ -47,12 +49,22 @@ const USAGE = `Usage: node jobs-funnel.mjs [--source S] [--skip-scan] [--skip-sc
   Scan (no model) → Haiku screen (your own Claude login) → data/jobs/shortlist.md.
   Never evaluates and never writes data/pipeline.md.`;
 
+// Scanner lines worth showing while it runs: login, one per search, one per
+// job page, errors. Everything else (and these) goes to the log file.
+const PROGRESS_LINE = /^\s*(?:\d+ search\(es\)|Search \d+\/\d+|→|\d+ new job|No new jobs|Job \d+:|LinkedIn:|ERROR|SKIPPED|Stopped|Fatal|Error)/;
+
+/** The scanner line to show as progress (trimmed), or null to keep it in the log only. */
+export function scanProgressLine(line) {
+  return PROGRESS_LINE.test(line) ? line.trim() : null;
+}
+
 /**
- * Default scan step: the source's scanner as a child process, its output to a
- * log file (the summary below is read from the database's runs table).
+ * Default scan step: the source's scanner as a child process. All its output
+ * goes to a log file; progress lines are also passed to `progress`.
+ * The numbers in the summary come from the database's runs table.
  * Returns { code, log, tail }.
  */
-export function spawnScanner(root, source, { headed = false } = {}) {
+export function spawnScanner(root, source, { headed = false, progress = () => {} } = {}) {
   const script = SCANNERS[source];
   const logDir = join(root, 'data', 'jobs', 'logs');
   mkdirSync(logDir, { recursive: true });
@@ -60,10 +72,13 @@ export function spawnScanner(root, source, { headed = false } = {}) {
   return new Promise((resolve) => {
     const out = createWriteStream(log);
     const child = spawn(process.execPath, [join(HERE, script), ...(headed ? ['--headed'] : [])], { stdio: ['ignore', 'pipe', 'pipe'] });
-    child.stdout.pipe(out, { end: false });
-    child.stderr.pipe(out, { end: false });
-    // Checkpoints need the user: pass those lines through.
-    child.stderr.on('data', (b) => { for (const l of String(b).split('\n')) if (/verif|checkpoint|captcha|log ?in|session/i.test(l)) process.stderr.write(`  ${l.trim()}\n`); });
+    for (const stream of [child.stdout, child.stderr]) {
+      createInterface({ input: stream }).on('line', (line) => {
+        out.write(`${line}\n`);
+        const shown = scanProgressLine(line);
+        if (shown) progress(shown);
+      });
+    }
     child.on('error', (err) => { out.end(); resolve({ code: 1, log, tail: [err.message] }); });
     child.on('close', (code) => {
       out.end(() => {
@@ -90,15 +105,20 @@ export function funnelSources(db, only = null) {
  */
 export async function runFunnel(db, root, { source = null, skipScan = false, skipScreen = false, headed = false, scan, call, cv, now = () => Date.now(), progress = () => {} } = {}) {
   const startedAt = new Date(now()).toISOString();
+  const t0 = Date.now();
+  const elapsed = () => { const s = Math.round((Date.now() - t0) / 1000); return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m${String(s % 60).padStart(2, '0')}s`; };
+  const steps = (skipScan ? 0 : 1) + (skipScreen ? 0 : 1) + 1;
+  let step = 0;
+  const header = (text) => progress(`[${++step}/${steps}] ${text} (${elapsed()})`);
   const summary = { startedAt, sources: [], scans: [], screen: null, newRows: [], shortlist: null, problems: [] };
   const sources = funnelSources(db, source);
   summary.sources = sources;
   if (source && !SCANNERS[source]) summary.problems.push(`no scanner for source "${source}"`);
 
   if (!skipScan) {
+    header(`Scan ${sources.join(', ') || '(no source)'} — no model; log in data/jobs/logs/`);
     for (const s of sources) {
-      progress(`Scanning ${s}…`);
-      const res = await (scan ? scan(s) : spawnScanner(root, s, { headed }));
+      const res = await (scan ? scan(s) : spawnScanner(root, s, { headed, progress: (l) => progress(`  ${l}`) }));
       const run = db.prepare(`SELECT * FROM runs WHERE kind = 'scan' AND source = ? AND started_at >= ? ORDER BY id DESC LIMIT 1`).get(s, startedAt) || null;
       const errors = run?.errors ? JSON.parse(run.errors) : [];
       summary.scans.push({
@@ -114,8 +134,10 @@ export async function runFunnel(db, root, { source = null, skipScan = false, ski
     if (!cv) cv = readCv(root);
     if (!cv) summary.problems.push('cv.md not found in the data root: screen skipped (the score needs it)');
     else {
-      progress('Screening new jobs with Haiku…');
-      const r = runScreen(db, { cv, ...(call ? { call } : {}), source, limit: DEFAULT_LIMIT, now, progress });
+      const waiting = db.prepare(`SELECT COUNT(*) AS n FROM jobs j JOIN jd ON jd.job_id = j.id WHERE j.stage = 'new' AND (? IS NULL OR j.source = ?)`).get(source, source).n;
+      const n = Math.min(waiting, DEFAULT_LIMIT);
+      header(n ? `Screen ${n} new job(s) with Haiku — ${BATCH_SIZE} per call, ${Math.ceil(n / BATCH_SIZE)} call(s)` : 'Screen — no new job waiting, no call');
+      const r = runScreen(db, { cv, ...(call ? { call } : {}), source, limit: DEFAULT_LIMIT, now, progress: (l) => progress(`  ${l}`) });
       summary.screen = {
         sent: r.sent, screened: r.screened.length, failed: r.failed.length, left: r.left, noJd: r.noJd,
         calls: r.calls, callErrors: r.errors?.length || 0, aborted: r.aborted || null, flagCounts: r.flagCounts,
@@ -125,6 +147,7 @@ export async function runFunnel(db, root, { source = null, skipScan = false, ski
     }
   }
 
+  header('Shortlist');
   const sl = writeShortlist(db, root, { source });
   summary.shortlist = { path: sl.path, total: sl.rows.length, eligible: sl.rows.filter((x) => x.eligible).length };
   const sinceRow = skipScan
@@ -148,6 +171,7 @@ export async function runFunnel(db, root, { source = null, skipScan = false, ski
     writeFileSync(path, renderShortlist(rows, { title: `New positions — run of ${startedAt.slice(0, 16).replace('T', ' ')} UTC`, generatedAt: startedAt }));
     summary.snapshot = { path, rows: rows.length };
   }
+  progress(`Done (${elapsed()})`);
   return summary;
 }
 
@@ -203,7 +227,7 @@ async function main(args) {
 
 if (isMainModule(import.meta.url)) {
   const args = process.argv.slice(2);
-  validateFlags(args, KNOWN_FLAGS, USAGE, { valueFlags: VALUE_FLAGS });
+  validateFlags(args, KNOWN_FLAGS, USAGE, { valueFlags: VALUE_FLAGS, requireOperand: true });
   main(args).then((code) => { process.exitCode = code; }, (err) => {
     console.error('Fatal:', err.message);
     process.exitCode = 1;

@@ -242,6 +242,7 @@ async function cmdJobs(cmd, pos, flags, { db, root }) {
       out(`  url: ${job.url}`);
       out(`  posted: ${job.posted_at || '?'} · first seen: ${job.first_seen} · live: ${job.live || '?'}${job.live_checked_at ? ` (${job.live_checked_at})` : ''}`);
       if (job.workplace || job.applicants) out(`  ${[job.workplace, job.applicants].filter(Boolean).join(' · ')}`);
+      if (job.company_industry || job.company_size) out(`  company: ${[job.company_industry, job.company_size && `${job.company_size} employees`].filter(Boolean).join(' · ')}`);
       if (keywords.length) out(`  found by: ${keywords.join(', ')}`);
       if (job.skip_reason) out(`  skipped: ${job.skip_reason}`);
       if (job.report) out(`  evaluated: report ${job.report}${job.eval_score != null ? ` · ${job.eval_score}/5` : ''} (${String(job.eval_at || '').slice(0, 10)})`);
@@ -249,7 +250,10 @@ async function cmdJobs(cmd, pos, flags, { db, root }) {
         const gate = jobEligibility(db, job.id);
         out(`  full evaluation: ${gate.eligible ? 'eligible' : `not eligible — ${gate.reason}${gate.quote ? `: "${gate.quote}"` : ''}`}`);
       }
-      for (const s of screens) out(`  ${s.level}: ${s.verdict || ''} ${s.score ?? ''} ${s.reason || ''}`);
+      // Latest Haiku screen only; older rows (and the removed L1 prescore) stay in --json.
+      const latest = screens.filter((s) => s.level === 'haiku').pop();
+      if (latest) out(`  screen: ${latest.verdict ? latest.verdict.replace(/_/g, ' ') : `${latest.score}/5`}${latest.reason ? ` · ${latest.reason}` : ''}`);
+      else out('  screen: not screened yet');
       out(jd ? `\n${jd.text.slice(0, 600)}${jd.text.length > 600 ? '\n…' : ''}` : '\n(no JD stored)');
       return 0;
     }
