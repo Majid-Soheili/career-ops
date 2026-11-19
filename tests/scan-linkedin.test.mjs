@@ -180,3 +180,54 @@ test('live check: LinkedIn job page text is classified on the job itself', () =>
   const wall = classifyLiveness({ status: 200, requestedUrl: url, finalUrl: 'https://www.linkedin.com/login', bodyText: 'Sign in', applyControls: [] });
   assert.equal(wall.result, 'uncertain'); // a login wall is unconfirmed, never closed
 });
+
+// ── job database wiring (no LinkedIn request: --plan only reads the DB) ──
+
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync as readFileSyncFs, existsSync as existsSyncFs } from 'fs';
+import { tmpdir } from 'os';
+import { join as joinPath, dirname as dirnamePath } from 'path';
+import { spawnSync } from 'child_process';
+import { fileURLToPath } from 'url';
+
+const REPO = dirnamePath(dirnamePath(fileURLToPath(import.meta.url)));
+
+function scanRoot() {
+  const root = mkdtempSync(joinPath(tmpdir(), 'scan-linkedin-db-'));
+  mkdirSync(joinPath(root, 'config'), { recursive: true });
+  mkdirSync(joinPath(root, 'data', '.linkedin'), { recursive: true });
+  writeFileSync(joinPath(root, 'portals.yml'), 'linkedin_search:\n  enabled: true\n  keywords: ["AI Engineer"]\n  locations:\n    - name: Germany\n');
+  writeFileSync(joinPath(root, 'config', 'profile.yml'), 'location:\n  country: Germany\n');
+  writeFileSync(joinPath(root, 'data', '.linkedin', 'last-run.json'), JSON.stringify({ lastSuccessfulRunAt: '2026-11-14T21:22:30.013Z' }));
+  return root;
+}
+
+function run(root, script, ...args) {
+  const env = { ...process.env, CAREER_OPS_ROOT: root };
+  for (const k of ['CAREER_OPS_DATA_DIR', 'CAREER_OPS_PORTALS', 'CAREER_OPS_PIPELINE', 'CAREER_OPS_JOBS_DB', 'CAREER_OPS_PROFILE']) delete env[k];
+  return spawnSync(process.execPath, [joinPath(REPO, script), ...args], { cwd: root, env, encoding: 'utf-8' });
+}
+
+test('scan refuses to run with no keywords in the job DB, and says how to seed', () => {
+  const root = scanRoot();
+  const r = run(root, 'scan-linkedin.mjs', '--plan');
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /keywords seed/);
+});
+
+test('--plan reads keywords from the DB; the window starts at the last pre-DB run', () => {
+  const root = scanRoot();
+  assert.equal(run(root, 'jobs-db.mjs', 'keywords', 'seed').status, 0);
+  run(root, 'jobs-db.mjs', 'keywords', 'add', 'LLMOps');
+  run(root, 'jobs-db.mjs', 'keywords', 'disable', 'AI Engineer');
+  const r = run(root, 'scan-linkedin.mjs', '--plan');
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /Keywords \(1, from data\/jobs\/jobs\.db\): LLMOps/);
+  assert.match(r.stdout, /last run 2026-11-14T21:22:30\.013Z/);
+  assert.equal(existsSyncFs(joinPath(root, 'data', 'pipeline.md')), false);
+});
+
+test('the scanner no longer writes data/pipeline.md or JD files at scan time', () => {
+  const src = readFileSyncFs(joinPath(REPO, 'scan-linkedin.mjs'), 'utf-8');
+  assert.doesNotMatch(src, /appendToPipeline|formatJdFile|jdRelativePath/);
+  assert.match(src, /runSourceScan/);
+});

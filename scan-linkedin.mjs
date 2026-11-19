@@ -12,18 +12,21 @@
  *
  * Ported from the user's msLinked project (mslinked/auth.py, jobs.py, details.py).
  *
- * What it does:
- *   1. Keywords from config/profile.yml archetypes (or linkedin_search.keywords),
- *      locations from config/profile.yml → location (or linkedin_search.locations).
+ * What it does (the LinkedIn adapter of the job database, lib/jobs-scan.mjs):
+ *   1. Keywords and locations come from the job database (data/jobs/jobs.db),
+ *      seeded once with `node jobs-db.mjs keywords seed`.
  *   2. Searches LinkedIn for jobs posted since the last run (first run: N days).
- *   3. Drops what the shared admission gate drops (seen, blacklist, title, location)
- *      and what max_posting_age_days drops, BEFORE opening any job page.
- *   4. Opens each remaining job once: archives the JD to jds/linkedin-{id}.md and
- *      checks it is still open (classifyLiveness on the job's own top card).
- *   5. Appends to data/pipeline.md and data/scan-history.tsv (source: linkedin).
+ *   3. Before opening any job page, skips jobs already in the database, what the
+ *      shared admission gate drops (seen, blacklist, title, location), what
+ *      max_posting_age_days drops, and stores same company + title from the
+ *      past month as a duplicate.
+ *   4. Opens each remaining job once: stores the JD and the live verdict
+ *      (classifyLiveness on the job's own top card) in the database.
+ *   5. Appends data/scan-history.tsv (source: linkedin). It does NOT write
+ *      data/pipeline.md: a job goes to evaluation only via `jobs-db.mjs promote`.
  *
  * Usage:
- *   node scan-linkedin.mjs                 # scan
+ *   node scan-linkedin.mjs                 # scan into data/jobs/jobs.db
  *   node scan-linkedin.mjs --plan          # print keywords × locations and the window, no LinkedIn request
  *   node scan-linkedin.mjs --dry-run       # scan, but write nothing
  *   node scan-linkedin.mjs --login         # only sign in and save the session
@@ -32,10 +35,9 @@
 
 import { chromium } from 'playwright';
 import { readFileSync, writeFileSync, existsSync, mkdirSync, chmodSync } from 'fs';
-import { join, dirname } from 'path';
+import { join } from 'path';
 import { loadYaml } from './lib/yaml-document.mjs';
 import {
-  appendToPipeline,
   appendToScanHistory,
   appendUnrecordedToScanHistory,
   buildPostingAgeFilter,
@@ -59,13 +61,15 @@ import {
   cleanDescription,
   parsePostedAgo,
   parseWorkplaceType,
-  jdRelativePath,
-  formatJdFile,
-  pipelineNote,
   linkedinJobId,
   jobUrl,
   PAGE_SIZE,
+  DEFAULTS,
 } from './lib/linkedin-search.mjs';
+import {
+  openJobsDb, jobsDbPath, getSource, setSourceLastRun, enabledKeywords, enabledLocations, DEFAULT_DEDUP_DAYS,
+} from './lib/jobs-db.mjs';
+import { runSourceScan } from './lib/jobs-scan.mjs';
 
 // ── Paths ────────────────────────────────────────────────────────────
 
@@ -84,7 +88,7 @@ const KNOWN_FLAGS = ['--dry-run', '--plan', '--login', '--check', '--no-record',
 const VALUE_FLAGS = ['--check', '--days', '--max-pages', '--max-details'];
 
 const USAGE = `Usage:
-  node scan-linkedin.mjs                   # scan LinkedIn and append new jobs to data/pipeline.md
+  node scan-linkedin.mjs                   # scan LinkedIn into the job database (data/jobs/jobs.db)
   node scan-linkedin.mjs --plan            # print keywords × locations and date window, no LinkedIn request
   node scan-linkedin.mjs --dry-run         # scan, but write nothing
   node scan-linkedin.mjs --login           # sign in (solve any checkpoint in the window) and save the session
@@ -112,15 +116,10 @@ async function loadEnv() {
   }
 }
 
-function readLastRun() {
-  try {
-    return JSON.parse(readFileSync(LAST_RUN_FILE, 'utf-8')).lastSuccessfulRunAt || null;
-  } catch {
-    return null;
-  }
-}
-
-function writeLastRun(isoTime) {
+// The date window lives in jobs.db (sources.last_run_at, seeded from
+// last-run.json on first open). last-run.json is still written so an older
+// checkout of the scanner keeps the same window.
+function writeLastRunFile(isoTime) {
   mkdirSync(STATE_DIR, { recursive: true });
   writeFileSync(LAST_RUN_FILE, JSON.stringify({ lastSuccessfulRunAt: isoTime }, null, 2) + '\n');
 }
@@ -276,6 +275,7 @@ async function scrapeResultsPage(page) {
 async function searchOne(page, { keyword, location, geoId, distanceKm, windowS, jobTypes, maxPages }) {
   const found = new Map();
   let total = null;
+  let pages = 0;
   for (let p = 0; p < maxPages; p++) {
     await page.goto(buildSearchUrl({ keyword, location, geoId, distanceKm, windowS, jobTypes, page: p }), { waitUntil: 'domcontentloaded' });
     await pause(2, 4);
@@ -284,10 +284,11 @@ async function searchOne(page, { keyword, location, geoId, distanceKm, windowS, 
     const fresh = cards.filter((c) => c.job_id && !found.has(c.job_id));
     for (const c of fresh) found.set(c.job_id, c);
     console.log(`    page ${p + 1}: ${cards.length} cards, ${fresh.length} new (total so far ${found.size}/${total ?? '?'})`);
-    if (fresh.length === 0 || cards.length < PAGE_SIZE || (total != null && found.size >= total)) break;
+    if (fresh.length === 0 || cards.length < PAGE_SIZE || (total != null && found.size >= total)) { pages = p + 1; break; }
+    pages = p + 1;
     await pause(3, 6);
   }
-  return [...found.values()];
+  return { cards: [...found.values()], pages };
 }
 
 // ── Job page (port of mslinked/details.py) ──────────────────────────
@@ -386,140 +387,141 @@ async function runCheck(rawUrl, { headless, record }) {
 
 // ── Scan ─────────────────────────────────────────────────────────────
 
-function printPlan(cfg, windowS, lastRunAt) {
-  console.log(`  Keywords (${cfg.keywords.length}, from ${cfg.keywordSource}): ${cfg.keywords.join(', ') || '(none)'}`);
-  console.log(`  Locations: ${cfg.locations.map((l) => l.name + (l.geoId ? ` [geoId ${l.geoId}]` : ' [NO geoId — will be skipped]') + (l.distanceKm != null ? ` (${l.distanceKm} km)` : '')).join(', ') || '(none)'}`);
-  console.log(`  Searches: ${cfg.keywords.length * cfg.locations.length} (keyword × location), up to ${cfg.maxPages} page(s) each`);
+function scanLimits(portals) {
+  const raw = portals?.linkedin_search || {};
+  const n = Number(raw.max_keywords);
+  const d = Number(portals?.job_db?.dedup_days);
+  return {
+    maxKeywords: Number.isInteger(n) && n > 0 ? n : DEFAULTS.maxKeywords,
+    dedupDays: Number.isInteger(d) && d > 0 ? d : DEFAULT_DEDUP_DAYS,
+  };
+}
+
+function printPlan({ keywords, locations, cfg, windowS, lastRunAt, maxKeywords, totalKeywords }) {
+  console.log(`  Keywords (${keywords.length}${totalKeywords > keywords.length ? ` of ${totalKeywords} enabled, max_keywords ${maxKeywords}` : ''}, from data/jobs/jobs.db): ${keywords.map((k) => k.keyword).join(', ') || '(none)'}`);
+  console.log(`  Locations: ${locations.map((l) => l.name + (l.geo_id ? ` [geoId ${l.geo_id}]` : ' [NO geoId — will be skipped]') + (l.distance_km != null ? ` (${l.distance_km} km)` : '')).join(', ') || '(none)'}`);
+  console.log(`  Searches: ${keywords.length * locations.length} (keyword × location), up to ${cfg.maxPages} page(s) each`);
   console.log(`  Window: jobs posted in the last ${(windowS / 3600).toFixed(1)} h${lastRunAt ? ` (last run ${lastRunAt})` : ' (first run)'}`);
   console.log(`  Job pages opened: at most ${cfg.maxDetails}; job types: ${cfg.jobTypes || 'any'}`);
 }
 
+/** Keywords and locations for this run from the DB, or null (with a message) when there is nothing to search. */
+function searchPlan(db, maxKeywords) {
+  const all = enabledKeywords(db, 'linkedin');
+  const keywords = all.slice(0, maxKeywords);
+  const locations = enabledLocations(db, 'linkedin');
+  if (!all.length || !locations.length) {
+    console.error(`\nNothing to search: ${!all.length ? 'no enabled keywords' : 'no enabled locations'} in data/jobs/jobs.db.`);
+    console.error('Run `node jobs-db.mjs keywords seed` once (copies them from portals.yml / config/profile.yml),');
+    console.error('or add them: `node jobs-db.mjs keywords add "AI Engineer"`, `node jobs-db.mjs locations add "Germany" --geo-id 101282230`.');
+    return null;
+  }
+  return { keywords, locations, totalKeywords: all.length };
+}
+
+/** LinkedIn as a source adapter for lib/jobs-scan.mjs. */
+function linkedinAdapter(page, { windowS, cfg, now }) {
+  return {
+    locationError: (loc) => (loc.geo_id
+      ? null
+      : `no LinkedIn geoId (LinkedIn would silently search the account's own location) — set one: node jobs-db.mjs locations add "${loc.name}" --geo-id N --source linkedin`),
+    async search(kw, loc) {
+      const { cards, pages } = await searchOne(page, {
+        keyword: kw.keyword, location: loc.name, geoId: loc.geo_id, distanceKm: loc.distance_km,
+        windowS, jobTypes: cfg.jobTypes, maxPages: cfg.maxPages,
+      });
+      await pause(3, 6);
+      const offers = cards.map((c) => cardToOffer(c, now)).filter(Boolean).map((o) => ({ ...o, sourceJobId: o.jobId }));
+      return { cards: offers, pages };
+    },
+    async readJob(card) {
+      const { description, header, verdict } = await readJobPage(page, card.url);
+      await pause(2.5, 5);
+      return {
+        live: verdict.result,
+        jdText: description || null,
+        workplace: parseWorkplaceType(header),
+        applicants: (String(header || '').match(/[^·\n]*\b(?:applicants?|clicked apply)\b[^·\n]*/i)?.[0] || '').trim(),
+        postedAt: parsePostedAgo(header, now),
+      };
+    },
+  };
+}
+
 async function runScan(cfg, portals, { headless, dryRun, days }) {
   const startedAt = new Date();
-  const lastRunAt = readLastRun();
-  const windowS = windowSeconds({ lastRunAt, now: startedAt.getTime(), firstRunDays: cfg.firstRunDays, days });
-  printPlan(cfg, windowS, lastRunAt);
-  if (!cfg.keywords.length || !cfg.locations.length) {
-    console.error('\nNothing to search: no keywords or no locations. Check linkedin_search in portals.yml and target_roles / location in config/profile.yml.');
-    process.exit(1);
-  }
-
-  const gate = createAdmissionGate({ config: portals });
-  const ageFilter = buildPostingAgeFilter(portals.max_posting_age_days, startedAt.getTime());
-  const date = localToday();
-
-  const handled = new Set();
-  const candidates = [];
-  const skipped = { seen: [], title: [], location: [], age: [], expired: [] };
-  const errors = [];
-  let totalCards = 0;
-
-  const { browser, context, page } = await openBrowser({ headless });
+  const { maxKeywords, dedupDays } = scanLimits(portals);
+  const db = await openJobsDb({ path: jobsDbPath(DATA_ROOT), dataRoot: DATA_ROOT });
   try {
-    await ensureLoggedIn(page, { headless });
+    const plan = searchPlan(db, maxKeywords);
+    const lastRunAt = getSource(db, 'linkedin')?.last_run_at || null;
+    const windowS = windowSeconds({ lastRunAt, now: startedAt.getTime(), firstRunDays: cfg.firstRunDays, days });
+    if (!plan) process.exit(1);
+    printPlan({ ...plan, cfg, windowS, lastRunAt, maxKeywords });
 
-    for (const loc of cfg.locations) {
-      if (!loc.geoId) {
-        // Without a geoId LinkedIn silently searches the account's own default location instead.
-        const msg = `no LinkedIn geoId for "${loc.name}" — add geo_id to linkedin_search.locations in portals.yml`;
-        console.log(`  SKIPPED location: ${msg}`);
-        errors.push({ keyword: '*', location: loc.name, error: msg });
-        continue;
-      }
-      for (const keyword of cfg.keywords) {
-        console.log(`  Searching "${keyword}" in ${loc.name}...`);
-        try {
-          const cards = await searchOne(page, { keyword, location: loc.name, geoId: loc.geoId, distanceKm: loc.distanceKm, windowS, jobTypes: cfg.jobTypes, maxPages: cfg.maxPages });
-          totalCards += cards.length;
-          for (const card of cards) {
-            const offer = cardToOffer(card);
-            if (!offer || handled.has(offer.jobId)) continue;
-            handled.add(offer.jobId);
-            const reason = gate.check(offer);
-            if (reason === 'seen') { skipped.seen.push(offer); continue; }
-            if (reason === 'blacklisted') continue; // counted by the gate, never recorded (as scan.mjs)
-            if (reason === 'title') { skipped.title.push(offer); continue; }
-            if (reason === 'location') { skipped.location.push(offer); continue; }
-            if (!ageFilter(offer.postedAt)) { skipped.age.push(offer); continue; }
-            candidates.push(offer);
-          }
-        } catch (err) {
-          console.log(`    ERROR: ${err.message}`);
-          errors.push({ keyword, location: loc.name, error: err.message });
-        }
-        await pause(3, 6);
+    const gate = createAdmissionGate({ config: portals });
+    const ageFilter = buildPostingAgeFilter(portals.max_posting_age_days, startedAt.getTime());
+    const date = localToday();
+
+    const { browser, context, page } = await openBrowser({ headless });
+    let r;
+    try {
+      await ensureLoggedIn(page, { headless });
+      r = await runSourceScan({
+        db, source: 'linkedin', adapter: linkedinAdapter(page, { windowS, cfg, now: startedAt.getTime() }),
+        keywords: plan.keywords, locations: plan.locations, gate, ageFilter,
+        maxDetails: cfg.maxDetails, dedupDays, dryRun, windowHours: windowS / 3600,
+      });
+    } finally {
+      await context.close();
+      await browser.close();
+    }
+
+    const complete = r.errors.length === 0 && r.deferred.length === 0;
+    if (!dryRun) {
+      if (r.inserted.length) await appendToScanHistory(r.inserted, date, 'added');
+      await appendUnrecordedToScanHistory(r.skipped.title, date, 'skipped_title');
+      await appendUnrecordedToScanHistory(r.skipped.location, date, 'skipped_location');
+      await appendUnrecordedToScanHistory(r.skipped.age, date, 'skipped_age');
+      await appendUnrecordedToScanHistory(r.skipped.seen, date, 'skipped_dup');
+      await appendUnrecordedToScanHistory(r.duplicates.map((d) => d.card), date, 'skipped_dup');
+      await appendUnrecordedToScanHistory(r.expired, date, 'skipped_expired');
+      // Only a run that searched everything and opened every candidate moves the window forward.
+      if (complete) {
+        setSourceLastRun(db, 'linkedin', startedAt.toISOString());
+        writeLastRunFile(startedAt.toISOString());
       }
     }
 
-    // Open each surviving job once: archive the JD and confirm it is still open.
-    const toOpen = candidates.slice(0, cfg.maxDetails);
-    if (toOpen.length) console.log(`\n  Reading ${toOpen.length} job page(s)...`);
-    for (const [i, offer] of toOpen.entries()) {
-      const { description, header, verdict } = await readJobPage(page, offer.url);
-      offer.verdict = verdict;
-      if (verdict.result === 'expired') {
-        skipped.expired.push(offer);
-      } else {
-        offer.description = description;
-        offer.workplaceType = parseWorkplaceType(header);
-        offer.applicants = (String(header || '').match(/[^·\n]*\b(?:applicants?|clicked apply)\b[^·\n]*/i)?.[0] || '').trim();
-        if (!Number.isFinite(offer.postedAt)) offer.postedAt = parsePostedAgo(header, startedAt.getTime());
-      }
-      console.log(`    [${i + 1}/${toOpen.length}] ${offer.title} — ${offer.company}: ${verdict.result}${description ? '' : ' (no JD)'}`);
-      await pause(2.5, 5);
+    printScanSummaryHeader('LinkedIn Scan', date);
+    console.log(`Searches:           ${r.searches}`);
+    console.log(`Result cards:       ${r.cards} (${r.distinct} distinct jobs)`);
+    console.log(`Already in DB:      ${r.known}`);
+    console.log(`Already seen:       ${r.skipped.seen.length}`);
+    console.log(`Filtered by title:  ${r.skipped.title.length}`);
+    console.log(`Filtered location:  ${r.skipped.location.length}`);
+    console.log(`Blacklisted:        ${r.skipped.blacklisted.length}`);
+    console.log(`Too old:            ${r.skipped.age.length}`);
+    console.log(`Duplicates:         ${r.duplicates.length} (same company + title in the past ${dedupDays} days)`);
+    console.log(`Job pages opened:   ${r.pagesOpened}`);
+    console.log(`Closed on LinkedIn: ${r.expired.length}`);
+    console.log(`New jobs:           ${r.inserted.length}${r.noJd ? ` (${r.noJd} without JD)` : ''}`);
+    if (r.deferred.length) console.log(`Not opened (cap):   ${r.deferred.length} — over max_details ${cfg.maxDetails}; the next run picks them up`);
+
+    if (r.errors.length) {
+      console.log(`\nErrors (${r.errors.length}):`);
+      for (const e of r.errors) console.log(`  ✗ "${e.keyword}" in ${e.location}: ${e.error}`);
     }
+    if (!complete && !dryRun) console.log('\nThe date window was not moved forward (errors or jobs over the page cap).');
+    if (r.inserted.length) {
+      console.log('\nNew jobs:');
+      for (const o of r.inserted) console.log(`  + #${o.id ?? '-'} ${o.company} | ${o.title} | ${o.location || 'N/A'}${o.workplace && !(o.location || '').includes(o.workplace) ? ` (${o.workplace})` : ''}`);
+    }
+    console.log(dryRun ? '\n(dry run — nothing saved)' : '\nSaved to data/jobs/jobs.db (nothing written to data/pipeline.md).');
+    console.log('→ `node jobs-db.mjs show <id>` to read one; `node jobs-db.mjs promote <id>` sends it to evaluation.');
   } finally {
-    await context.close();
-    await browser.close();
+    db.close();
   }
-
-  const admitted = candidates.filter((o) => o.verdict?.result !== 'expired');
-  for (const offer of admitted) {
-    if (offer.description) offer.note = pipelineNote(offer.jobId);
-  }
-  const withoutJd = admitted.filter((o) => !o.description).length;
-
-  if (!dryRun) {
-    for (const offer of admitted) {
-      if (!offer.description) continue;
-      const file = join(DATA_ROOT, jdRelativePath(offer.jobId));
-      mkdirSync(dirname(file), { recursive: true });
-      writeFileSync(file, formatJdFile(offer, offer.description, date));
-    }
-    if (admitted.length) {
-      await appendToPipeline(admitted);
-      await appendToScanHistory(admitted, date, 'added');
-    }
-    await appendUnrecordedToScanHistory(skipped.title, date, 'skipped_title');
-    await appendUnrecordedToScanHistory(skipped.location, date, 'skipped_location');
-    await appendUnrecordedToScanHistory(skipped.age, date, 'skipped_age');
-    await appendUnrecordedToScanHistory(skipped.seen, date, 'skipped_dup');
-    await appendUnrecordedToScanHistory(skipped.expired, date, 'skipped_expired');
-    // Only a run that searched everything moves the window forward.
-    if (errors.length === 0) writeLastRun(startedAt.toISOString());
-  }
-
-  printScanSummaryHeader('LinkedIn Scan', date);
-  console.log(`Searches:           ${cfg.keywords.length * cfg.locations.length}`);
-  console.log(`Result cards:       ${totalCards} (${handled.size} distinct jobs)`);
-  console.log(`Already seen:       ${skipped.seen.length}`);
-  console.log(`Filtered by title:  ${skipped.title.length}`);
-  console.log(`Filtered location:  ${skipped.location.length}`);
-  console.log(`Blacklisted:        ${gate.counts.blacklisted}`);
-  console.log(`Too old:            ${skipped.age.length}`);
-  console.log(`Closed on LinkedIn: ${skipped.expired.length}`);
-  console.log(`New offers:         ${admitted.length}${withoutJd ? ` (${withoutJd} without archived JD)` : ''}`);
-
-  if (errors.length) {
-    console.log(`\nErrors (${errors.length}) — the date window was not moved forward:`);
-    for (const e of errors) console.log(`  ✗ "${e.keyword}" in ${e.location}: ${e.error}`);
-  }
-  if (admitted.length) {
-    console.log('\nNew offers:');
-    for (const o of admitted) console.log(`  + ${o.company} | ${o.title} | ${o.location || 'N/A'}${o.workplaceType && !(o.location || '').includes(o.workplaceType) ? ` (${o.workplaceType})` : ''}`);
-    console.log(dryRun ? '\n(dry run — nothing saved)' : '\nSaved to data/pipeline.md (JDs in jds/linkedin-*.md)');
-  }
-  console.log('\n→ Run /career-ops pipeline to evaluate new offers.');
 }
 
 // ── Main ─────────────────────────────────────────────────────────────
@@ -564,7 +566,16 @@ async function main() {
   }
 
   if (hasFlag(args, '--plan')) {
-    printPlan(cfg, windowSeconds({ lastRunAt: readLastRun(), firstRunDays: cfg.firstRunDays, days }), readLastRun());
+    const { maxKeywords } = scanLimits(portals);
+    const db = await openJobsDb({ path: jobsDbPath(DATA_ROOT), dataRoot: DATA_ROOT });
+    try {
+      const plan = searchPlan(db, maxKeywords);
+      if (!plan) process.exit(1);
+      const lastRunAt = getSource(db, 'linkedin')?.last_run_at || null;
+      printPlan({ ...plan, cfg, windowS: windowSeconds({ lastRunAt, firstRunDays: cfg.firstRunDays, days }), lastRunAt, maxKeywords });
+    } finally {
+      db.close();
+    }
     return;
   }
 
