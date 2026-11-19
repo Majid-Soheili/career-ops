@@ -1,7 +1,7 @@
 # Tasks: low-token job funnel (LinkedIn first)
 
 Companion to `.claude/plans/linkedin-static-funnel.md` (the design). This file is the
-step-by-step build list. Branch: `feature/linkedin-scan`. Status: **phases 0–1 done 2026-11-19** (verified with two real LinkedIn runs).
+step-by-step build list. Branch: `feature/linkedin-scan`. Status: **phases 0–2 done 2026-11-19** (phase 1 verified with two real LinkedIn runs, phase 2 on the 135 stored jobs).
 
 Rules for every task:
 - Tick the box when the code **and** its tests pass (`node --test tests/<file>`), then run
@@ -155,35 +155,57 @@ pages; nothing is written to `pipeline.md` at scan time.
 ## Phase 2 — L1 static prescore + shortlist
 
 ### 2.1 Rules file
-- [ ] `templates/prescore.example.yml` (system) and copy-on-first-run to
+- [x] `templates/prescore.example.yml` (system) and copy-on-first-run to
   `config/prescore.yml` (user layer): German stopwords, English stopwords, German-required
   regexes, German-nice regexes, agency names, agency phrases, mismatch keywords.
-- [ ] Seed the lists from the real reasons in `data/evaluation-checklist.md`.
+- [x] Seed the lists from the real reasons in `data/evaluation-checklist.md`.
 
 ### 2.2 `lib/prescore.mjs` (pure functions)
-- [ ] `detectLanguage(text)` → `en|de|other` + ratio.
-- [ ] `germanRequirement(text)` → `required|nice|none` + matched phrase.
-- [ ] `isAgency(company, text)` → bool + evidence.
-- [ ] `skillCoverage(text, cvText)` using `extractJdSkills()` from `jd-skill-gap.mjs` →
+- [x] `detectLanguage(text)` → `en|de|other` + ratio.
+- [x] `germanRequirement(text)` → `required|nice|none` + matched phrase.
+- [x] `isAgency(company, text)` → bool + evidence.
+- [x] `skillCoverage(text, cvText)` using `extractJdSkills()` from `jd-skill-gap.mjs` →
   coverage %, matched, top missing.
-- [ ] `mismatch(text)` → matched off-target words.
-- [ ] `ruleScore(results)` → 0–5 and `flags[]`. **Flags never drop a job.**
-- [ ] Test `tests/prescore.test.mjs`: fixtures — German JD, English JD with "fließend
+- [x] `mismatch(text)` → matched off-target words.
+- [x] `ruleScore(results)` → 0–5 and `flags[]`. **Flags never drop a job.**
+- [x] Test `tests/prescore.test.mjs`: fixtures — German JD, English JD with "fließend
   Deutsch", English JD with "German is a plus", agency ("our client"), off-target (Terraform),
   clean match.
 
 ### 2.3 `jobs-prescore.mjs`
-- [ ] Reads jobs with `stage = new`, writes one `screens` row (`level = prescore`), sets
+- [x] Reads jobs with `stage = new`, writes one `screens` row (`level = prescore`), sets
   `stage = prescored`, one transaction per job. `--limit`, `--source`, `--json`.
-- [ ] Test: second run processes 0 jobs.
+- [x] Test: second run processes 0 jobs.
 
 ### 2.4 Shortlist
-- [ ] `jobs-db.mjs shortlist [--min-fit N] [--source S] [--new]` (SQL over `jobs` +
+- [x] `jobs-db.mjs shortlist [--min-fit N] [--source S] [--new]` (SQL over `jobs` +
   `latest_screen`; excludes duplicate / skipped / evaluated).
-- [ ] Writes `data/jobs/shortlist.md` with the plan's columns; 🆕 for `first_seen` after the
+- [x] Writes `data/jobs/shortlist.md` with the plan's columns; 🆕 for `first_seen` after the
   previous run.
-- [ ] `keywords stats [--since 30d]` (joins `keyword_runs`, `job_keywords`, `latest_screen`).
-- [ ] Test: shortlist order (L2 fit, then L1 score), 🆕 marking.
+- [x] `keywords stats [--since 30d]` (joins `keyword_runs`, `job_keywords`, `latest_screen`).
+- [x] Test: shortlist order (L2 fit, then L1 score), 🆕 marking.
+
+### Built differently from the plan (phase 2)
+- **No copy-on-first-run.** `jobs-prescore.mjs` reads `config/prescore.yml` if it exists,
+  else `templates/prescore.example.yml` directly, so nothing is written to the user layer
+  automatically. Copy the template to change the rules; `--rescore` re-scores after an edit.
+- **Skill overlap uses `extractSkills()` from `skill-extract.mjs`**, not `extractJdSkills()`:
+  on the real LinkedIn JDs `extractJdSkills()` found nothing in 82 of 135 (it needs a
+  requirements heading); the shared vocabulary found skills in 132 of 135.
+- **Smoothed coverage** `(matched + 1) / (total + 2)`: a JD with 1 recognised skill out of 1
+  no longer scores 5.
+- Rules tuned on the real data: a sentence matching "nice" is not "required", but the nice
+  pattern must not reach across "Englisch" ("Sehr gute Deutschkenntnisse, gute
+  Englischkenntnisse von Vorteil" is required); `german\b` so "Germany" never counts;
+  agency phrases only where the employer is hidden ("our client is", "für unseren Kunden"),
+  not a consultancy's "für unsere Kunden".
+- `--min-fit` is `--min-score` (applies to L1 or L2). `--dry-run` and `--rescore` added.
+- `modes/linkedin-scan.md`: the agent runs `jobs-prescore.mjs` after the scan and shows the
+  new rows of the shortlist before asking.
+- Tests: `tests/jobs-prescore.test.mjs` (real JD sentences as fixtures), CLI case in
+  `tests/jobs-db-cli.test.mjs`.
+- Result 2026-11-19 on the 135 stored jobs: jd-german 55, german-required 54, agency 19,
+  off-target 23, german-nice 11. All 13 English-JD German-required flags checked by hand: correct.
 
 ---
 

@@ -1,6 +1,6 @@
 # Plan: low-token job funnel (static → light LLM → concise eval), LinkedIn first
 
-Status: **step 1 implemented 2026-11-19** (see the task list); steps 2–6 not started. Branch: `feature/linkedin-scan`. Written 2026-11-18; storage switched to SQLite the same day.
+Status: **steps 1–2 implemented 2026-11-19** (see the task list); steps 3–6 not started. Branch: `feature/linkedin-scan`. Written 2026-11-18; storage switched to SQLite the same day.
 Step-by-step build list: `.claude/plans/linkedin-static-funnel-tasks.md`.
 
 ## Problem
