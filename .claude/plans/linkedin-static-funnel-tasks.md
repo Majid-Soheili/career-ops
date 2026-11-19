@@ -319,7 +319,7 @@ Decisions 7–11, 15, 17 and open questions 12–14, 16 in the plan. Prompt, sch
 
 ### 5.6 Follow-ups from the first real evaluation
 - [x] Dated snapshots: each funnel run writes its new positions to `data/jobs/shortlists/{date}_{time}.md` (never overwritten); `shortlist.md` stays the current state (user request 2026-11-19).
-- [ ] Screen score too generous for domain mismatch: count a CV skill only when it appears in an Experience bullet (not only in the Skills list), and ask Haiku for the domain (e.g. "computer vision / autonomous driving") as a separate field matched against cv.md. Re-run the eval and compare on #155.
+- [~] **Dropped 2026-11-19 (user decision): the screen score stays fast and shallow; the full evaluation is where fit is judged.** Was: screen score too generous for domain mismatch: count a CV skill only when it appears in an Experience bullet (not only in the Skills list), and ask Haiku for the domain (e.g. "computer vision / autonomous driving") as a separate field matched against cv.md. Re-run the eval and compare on #155.
 
 ---
 
