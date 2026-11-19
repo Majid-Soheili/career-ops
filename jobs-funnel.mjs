@@ -6,7 +6,9 @@
  *
  *   L0  scan each enabled source into data/jobs/jobs.db (scan-linkedin.mjs; no model)
  *   L2  jobs-screen: Haiku reads every new job (5 per call, your own Claude login)
- *   →   data/jobs/shortlist.md, and a short summary with the new positions
+ *   →   data/jobs/shortlist.md (current state: every open position), plus a dated
+ *       snapshot of this run's new positions in data/jobs/shortlists/{date}_{time}.md,
+ *       and a short summary
  *
  * Never evaluates and never writes data/pipeline.md: full evaluation is only
  * `/career-ops linkedin-eval` (or `jobs-db.mjs promote`) for jobs the user picks.
@@ -24,14 +26,14 @@
  */
 
 import { spawn } from 'child_process';
-import { createWriteStream, mkdirSync, readFileSync } from 'fs';
+import { createWriteStream, mkdirSync, readFileSync, writeFileSync } from 'fs';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import { getCareerOpsRoot } from './path-resolver.mjs';
 import { isMainModule } from './lib/is-main-module.mjs';
 import { flagValue, hasFlag, validateFlags } from './lib/cli-flags.mjs';
 import { openJobsDb, jobsDbPath, shortlistRows } from './lib/jobs-db.mjs';
-import { writeShortlist } from './lib/shortlist.mjs';
+import { writeShortlist, renderShortlist } from './lib/shortlist.mjs';
 import { runScreen, readCv, DEFAULT_LIMIT } from './jobs-screen.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -135,6 +137,17 @@ export async function runFunnel(db, root, { source = null, skipScan = false, ski
   }));
   // Eligible first, each part best score first (shortlistRows order).
   summary.newRows.sort((a, b) => Number(b.eligible) - Number(a.eligible));
+
+  // A dated record of what this run found; shortlist.md keeps changing, this does not.
+  if (!skipScan) {
+    const rows = shortlistRows(db, { source, onlyNewSince: startedAt });
+    const stamp = startedAt.slice(0, 16).replace('T', '_').replace(':', '');
+    const dir = join(root, 'data', 'jobs', 'shortlists');
+    mkdirSync(dir, { recursive: true });
+    const path = join(dir, `${stamp}.md`);
+    writeFileSync(path, renderShortlist(rows, { title: `New positions — run of ${startedAt.slice(0, 16).replace('T', ' ')} UTC`, generatedAt: startedAt }));
+    summary.snapshot = { path, rows: rows.length };
+  }
   return summary;
 }
 
@@ -164,6 +177,7 @@ export function renderSummary(s, root = '') {
     lines.push(`  Not eligible: ${out.length} (${Object.entries(why).map(([k, n]) => `${k} ${n}`).join(', ')}) — listed in shortlist.md`);
   }
   if (s.shortlist) lines.push('', `Shortlist: ${s.shortlist.total} position(s), ${s.shortlist.eligible} eligible → ${s.shortlist.path.replace(root ? `${root}/` : '', '')}`);
+  if (s.snapshot) lines.push(`This run's new positions: ${s.snapshot.path.replace(root ? `${root}/` : '', '')}`);
   return lines.join('\n');
 }
 

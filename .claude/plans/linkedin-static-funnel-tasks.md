@@ -309,15 +309,17 @@ Decisions 7–11, 15, 17 and open questions 12–14, 16 in the plan. Prompt, sch
   from `node jobs-db.mjs show <id> --json`, don't recompute language/agency/skills, blocks A–F
   as bullets (cap per block), keep header (URL, Legitimacy, Verification), archived JD and
   Machine Summary.
-- [ ] Manual check: one real job end to end; compare report length and quality with an
-  earlier full report.
+- [x] Manual check 2026-11-19: SafeAD #155 (screen 4.4) end to end → report 051, 2.6/5 Skip. Report 12 KB vs 33 KB for report 040 (same structure, A–F as bullets). Promote reused the 6.5 h old live check (no page). Finding: the screen's skill match counts a skill listed only in cv.md's Skills section (C++, PyTorch) and Haiku's must-have list missed the domain (vision perception for autonomous driving), so a 4.4 screen became a 2.6 evaluation → follow-up 5.6.
 
 ### 5.5 Phase 5 acceptance
 - [ ] `/career-ops linkedin-scan` on a real day: shortlist shown, question asked, nothing
   evaluated on "no".
-- [ ] `/career-ops linkedin-eval 1` evaluates exactly one job; running it again prints the
-  existing report.
+- [x] `/career-ops linkedin-eval 155` evaluated exactly one job; again → `show` prints `evaluated: report 051`, `promote` writes nothing, the job left the shortlist.
 - [ ] `node test-all.mjs` green; `node verify-pipeline.mjs` clean.
+
+### 5.6 Follow-ups from the first real evaluation
+- [x] Dated snapshots: each funnel run writes its new positions to `data/jobs/shortlists/{date}_{time}.md` (never overwritten); `shortlist.md` stays the current state (user request 2026-11-19).
+- [ ] Screen score too generous for domain mismatch: count a CV skill only when it appears in an Experience bullet (not only in the Skills list), and ask Haiku for the domain (e.g. "computer vision / autonomous driving") as a separate field matched against cv.md. Re-run the eval and compare on #155.
 
 ---
 

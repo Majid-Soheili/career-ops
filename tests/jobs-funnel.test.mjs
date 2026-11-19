@@ -85,6 +85,13 @@ test('funnel: scan → screen → shortlist; a second run opens 0 pages, makes 0
   assert.equal(second.screen.screened, 0);
   assert.equal(second.newRows.length, 0);
   assert.equal(existsSync(join(root, 'data', 'pipeline.md')), false, 'the funnel never writes pipeline.md');
+  // One dated snapshot per run: the first holds the 2 new positions, the second none; both kept.
+  assert.match(first.snapshot.path, /data\/jobs\/shortlists\/2026-11-20_0800\.md$/);
+  assert.equal(first.snapshot.rows, 2);
+  assert.match(readFileSync(first.snapshot.path, 'utf-8'), /New positions — run of 2026-11-20 08:00 UTC[\s\S]*Acme AI[\s\S]*Recruit Co/);
+  assert.match(second.snapshot.path, /2026-11-20_0801\.md$/);
+  assert.equal(second.snapshot.rows, 0);
+  assert.ok(existsSync(first.snapshot.path), 'earlier snapshot not overwritten');
   db.close();
 });
 

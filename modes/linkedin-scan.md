@@ -34,7 +34,7 @@ Without the funnel, the steps are `node scan-linkedin.mjs`, then `node jobs-scre
 
 - `data/jobs/jobs.db`: one row per job (stage `new`, `duplicate` with the original's id, or `skipped` when closed), its JD, its live verdict, which keyword found it, and one row per run and per keyword × location search.
 - On `node jobs-db.mjs promote <id>` only (eligible jobs, after the live check): `jds/linkedin-{id}.md` (the JD as read during the scan) and the `data/pipeline.md` line `- [ ] https://www.linkedin.com/jobs/view/{id}/ | {company} | {title} | {location} | posted: {date} | note: jd local:jds/linkedin-{id}.md; LinkedIn live check {date}`.
-- `data/jobs/shortlist.md`: eligible positions, then the not-eligible ones; `data/jobs/logs/`: the funnel's scan logs.
+- `data/jobs/shortlist.md`: the current state — every open position, eligible first (evaluated, skipped and duplicate jobs drop out). `data/jobs/shortlists/{date}_{time}.md`: a dated snapshot of each funnel run's new positions, never overwritten. `data/jobs/logs/`: the funnel's scan logs.
 - `data/scan-history.tsv`: rows with portal `linkedin` (`added` = stored in the database, `skipped_title`, `skipped_location`, `skipped_age`, `skipped_dup` = already seen or a duplicate, `skipped_expired`).
 
 ## Evaluating these entries (rule for `pipeline`, `oferta`, `auto-pipeline`)
