@@ -139,3 +139,39 @@ test('a location the adapter cannot search is skipped and reported', async () =>
   assert.equal(r.searches, 2);
   assert.deepEqual(r.errors.map((e) => e.location), ['Atlantis']);
 });
+
+test('a fatal adapter error (session ended) stops the run, keeps what was stored, records an error', async () => {
+  const db = await setup();
+  const lost = Object.assign(new Error('LinkedIn ended the session'), { fatal: true });
+  const reads = [];
+  const adapter = {
+    search: async (kw) => (kw.keyword === 'AI Engineer' ? [card(301, 'A', 'AI Engineer'), card(302, 'B', 'ML Engineer'), card(303, 'C', 'Data Scientist')] : []),
+    readJob: async (c) => {
+      reads.push(c.sourceJobId);
+      if (c.sourceJobId === '302') throw lost;
+      return { live: 'active', jdText: `JD ${c.title}` };
+    },
+  };
+  const r = await run(db, adapter);
+  assert.deepEqual(reads, ['301', '302'], 'nothing opened after the session ended');
+  assert.equal(r.inserted.length, 1);
+  assert.equal(r.deferred.length, 2);
+  assert.match(r.errors.map((e) => e.error).join(), /ended the session/);
+  assert.match(db.prepare('SELECT errors FROM runs').get().errors, /ended the session/);
+
+  // A fatal error during search stops the remaining searches too.
+  const db2 = await setup();
+  const searched = [];
+  const r2 = await run(db2, { search: async (kw) => { searched.push(kw.keyword); throw lost; }, readJob: async () => ({}) });
+  assert.deepEqual(searched, ['AI Engineer']);
+  assert.equal(r2.errors.length, 1);
+});
+
+test('pages that never give a JD make the run incomplete (error recorded)', async () => {
+  const db = await setup();
+  const cards = [card(401, 'A', 'AI Engineer'), card(402, 'B', 'ML Engineer'), card(403, 'C', 'Data Scientist')];
+  const r = await run(db, { search: async (kw) => (kw.keyword === 'AI Engineer' ? cards : []), readJob: async () => ({ live: 'active', jdText: '' }) });
+  assert.equal(r.inserted.length, 3);
+  assert.equal(r.noJd, 3);
+  assert.match(r.errors.map((e) => e.error).join(), /no job description read from any of 3 pages/);
+});

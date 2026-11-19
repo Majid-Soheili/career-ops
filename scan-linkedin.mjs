@@ -32,6 +32,7 @@
  *   node scan-linkedin.mjs --login         # only sign in and save the session
  *   node scan-linkedin.mjs --check <url>   # is this LinkedIn job still open? (JSON)
  *   node scan-linkedin.mjs --backfill-industry [--limit N]
+ *   node scan-linkedin.mjs --refetch-jd [--limit N]   # JD for new jobs stored without one
  *                                          # company industry + size for stored jobs: one page per company
  */
 
@@ -72,7 +73,7 @@ import {
 } from './lib/linkedin-search.mjs';
 import {
   openJobsDb, jobsDbPath, getSource, setSourceLastRun, enabledKeywords, enabledLocations, DEFAULT_DEDUP_DAYS,
-  setCompanyFacts, findJobByUrl, setLive,
+  setCompanyFacts, findJobByUrl, setLive, setJd, jobsWithoutJd, skipJob,
 } from './lib/jobs-db.mjs';
 import { runSourceScan } from './lib/jobs-scan.mjs';
 
@@ -89,7 +90,7 @@ const CHECKPOINT_TIMEOUT_MS = 180_000;
 
 // ── Args ─────────────────────────────────────────────────────────────
 
-const KNOWN_FLAGS = ['--dry-run', '--plan', '--login', '--check', '--no-record', '--backfill-industry', '--limit', '--days', '--max-pages', '--max-details', '--headless', '--headed', '--help', '-h'];
+const KNOWN_FLAGS = ['--dry-run', '--plan', '--login', '--check', '--no-record', '--backfill-industry', '--refetch-jd', '--limit', '--days', '--max-pages', '--max-details', '--headless', '--headed', '--help', '-h'];
 const VALUE_FLAGS = ['--check', '--days', '--max-pages', '--max-details', '--limit'];
 
 const USAGE = `Usage:
@@ -99,6 +100,7 @@ const USAGE = `Usage:
   node scan-linkedin.mjs --login           # sign in (solve any checkpoint in the window) and save the session
   node scan-linkedin.mjs --check <url>     # live check of one LinkedIn job (JSON); --no-record skips scan-history
   node scan-linkedin.mjs --backfill-industry [--limit N]  # company industry and size for stored jobs (one page per company)
+  node scan-linkedin.mjs --refetch-jd [--limit N]         # read the JD again for new jobs stored without one
   Options: --days N (force the date window) --max-pages N --max-details N
            --headed (show the browser window; default is headless, --login is always headed)`;
 
@@ -154,6 +156,28 @@ async function isLoggedIn(page) {
 }
 
 const isCheckpoint = (page) => /\/checkpoint|\/challenge/.test(page.url());
+
+/** The session ended mid-run (logged out, bot check). Fatal: the scan stops, the window stays. */
+export class SessionLostError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'SessionLostError';
+    this.fatal = true;
+  }
+}
+
+/**
+ * After every page load: still logged in? LinkedIn can end the session in the
+ * middle of a run and then serve its public pages, which look like empty
+ * searches and jobs without a description.
+ */
+async function assertSession(page) {
+  const url = page.url();
+  const title = await page.title().catch(() => '');
+  if (/\/(uas\/login|login|authwall|checkpoint|challenge)\b/.test(new URL(url).pathname) || /just a moment/i.test(title) || !(await isLoggedIn(page))) {
+    throw new SessionLostError('LinkedIn ended the session (logged out or a bot check). Stopped; wait a while, then run `node scan-linkedin.mjs --login`.');
+  }
+}
 
 async function waitFor(predicate, timeoutMs, stepMs = 1000) {
   const deadline = Date.now() + timeoutMs;
@@ -285,6 +309,7 @@ async function searchOne(page, { keyword, location, geoId, distanceKm, windowS, 
   for (let p = 0; p < maxPages; p++) {
     await page.goto(buildSearchUrl({ keyword, location, geoId, distanceKm, windowS, jobTypes, page: p }), { waitUntil: 'domcontentloaded' });
     await pause(2, 4);
+    await assertSession(page);
     if (p === 0) total = await totalResults(page);
     const cards = await scrapeResultsPage(page);
     const fresh = cards.filter((c) => c.job_id && !found.has(c.job_id));
@@ -339,6 +364,7 @@ async function readJobPage(page, url) {
   } catch (err) {
     return { verdict: { result: 'uncertain', code: 'navigation_failed', reason: err.message } };
   }
+  await assertSession(page);
   let loaded = true;
   try {
     await page.locator(ABOUT_JOB).first().waitFor({ timeout: 15_000 });
@@ -471,6 +497,42 @@ async function runIndustryBackfill({ headless, limit }) {
     db.close();
   }
   console.log(`Found ${found}/${todo.length}. Next: node jobs-screen.mjs --rescore`);
+}
+
+// ── --refetch-jd ─────────────────────────────────────────────────────
+
+/**
+ * Jobs stored at stage `new` without a JD (the page did not render, or the
+ * session ended mid-scan): open each page again and store the JD, the live
+ * verdict and the company facts. A closed job is marked skipped.
+ */
+async function runRefetchJd({ headless, limit }) {
+  const db = await openJobsDb({ path: jobsDbPath(DATA_ROOT), dataRoot: DATA_ROOT });
+  const all = jobsWithoutJd(db, 'linkedin');
+  const todo = Number.isInteger(limit) && limit > 0 ? all.slice(0, limit) : all;
+  console.log(`Jobs without a JD: ${all.length}; opening ${todo.length} page(s).`);
+  if (!todo.length) { db.close(); return; }
+  const { browser, context, page } = await openBrowser({ headless });
+  let got = 0;
+  try {
+    await ensureLoggedIn(page, { headless });
+    for (const [i, job] of todo.entries()) {
+      if (i > 0) await pause(2.5, 5);
+      const { description, industry, size, verdict } = await readJobPage(page, job.url);
+      setLive(db, job.id, verdict.result);
+      setCompanyFacts(db, job.company_norm, { industry, size });
+      let note;
+      if (verdict.result === 'expired') { skipJob(db, job.id, 'expired'); note = 'closed, skipped'; }
+      else if (setJd(db, job.id, description)) { got++; note = 'JD stored'; }
+      else note = `no JD (${verdict.result})`;
+      console.log(`  [${i + 1}/${todo.length}] #${job.id} ${job.company} — ${job.title}: ${note}`);
+    }
+  } finally {
+    await context.close();
+    await browser.close();
+    db.close();
+  }
+  console.log(`JD stored for ${got}/${todo.length}. Next: node jobs-screen.mjs`);
 }
 
 // ── Scan ─────────────────────────────────────────────────────────────
@@ -631,6 +693,11 @@ async function main() {
       process.exit(2);
     }
     return runCheck(url, { headless, record: !hasFlag(args, '--no-record') });
+  }
+
+  if (hasFlag(args, '--refetch-jd')) {
+    const limit = hasFlag(args, '--limit') ? safeIntFlag(flagValue(args, '--limit'), null) : null;
+    return runRefetchJd({ headless, limit });
   }
 
   if (hasFlag(args, '--backfill-industry')) {

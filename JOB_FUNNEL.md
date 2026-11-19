@@ -71,6 +71,7 @@ node scan-linkedin.mjs --dry-run --max-pages 1 --max-details 5   # small test, w
 node scan-linkedin.mjs --login         # sign in once in a visible window, save the session
 node scan-linkedin.mjs --check <url>   # is this LinkedIn job still open? (JSON)
 node scan-linkedin.mjs --backfill-industry [--limit N]   # company industry + size for older jobs
+node scan-linkedin.mjs --refetch-jd [--limit N]          # read the JD again for new jobs stored without one
 ```
 
 - Searches only jobs posted since the last complete run.
@@ -149,6 +150,8 @@ node jobs-db.mjs locations add "Germany" --geo-id 101282230 [--distance-km N]
 |---|---|
 | `No saved LinkedIn session` | `node scan-linkedin.mjs --login` once |
 | `LinkedIn asked for verification` | `node scan-linkedin.mjs --login`, complete it in the window |
+| `STOPPED: LinkedIn ended the session` | LinkedIn logged you out mid-run (often with a bot check). Wait a few hours, then `node scan-linkedin.mjs --login`, then `node scan-linkedin.mjs --refetch-jd` and `node jobs-screen.mjs`. The date window does not move, so the next scan covers the same period |
+| `no job description read from any of N pages` | the run counts as incomplete (window not moved); usually the same logout, or a new LinkedIn layout |
 | `Stopped early` (screen) | Haiku calls failed; the jobs stay `new` and the next run retries them |
 | Backfill `Stopped: 5 pages in a row without the company box` | LinkedIn is slowing you down; run again later |
 | `not eligible — …` on promote | the reason and quote are shown; `--force` only if you really want it |

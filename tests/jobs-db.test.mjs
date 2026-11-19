@@ -269,3 +269,16 @@ test('keyword stats join searches, found jobs and their Haiku flags', async () =
   assert.equal(unused.id, kw2);
   assert.equal(unused.searches, 0);
 });
+
+test('setJd stores a missing JD once; jobsWithoutJd lists new jobs without one', async () => {
+  const { setJd, jobsWithoutJd } = await import('../lib/jobs-db.mjs');
+  const db = await memDb();
+  const a = insertJob(db, job({ sourceJobId: 91, title: 'Role A' }), { now: T0 });
+  const b = insertJob(db, job({ sourceJobId: 92, title: 'Role B', jdText: 'has one' }), { now: T0 });
+  assert.deepEqual(jobsWithoutJd(db, 'linkedin').map((j) => j.id), [a]);
+  assert.equal(setJd(db, a, 'the JD'), true);
+  assert.equal(setJd(db, a, 'again'), false, 'never overwrites');
+  assert.equal(setJd(db, b, ''), false);
+  assert.deepEqual(jobsWithoutJd(db, 'linkedin'), []);
+  assert.equal(getJd(db, a).text, 'the JD');
+});
