@@ -4,3 +4,11 @@ scan-linkedin.mjs
 lib/linkedin-search.mjs
 modes/linkedin-scan.md
 .claude/plans/
+# Low-token job funnel (jobs.db), same branch.
+jobs-db.mjs
+jobs-prescore.mjs
+lib/jobs-db.mjs
+lib/jobs-scan.mjs
+lib/sqlite.mjs
+lib/prescore.mjs
+lib/shortlist.mjs
