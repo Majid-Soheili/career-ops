@@ -7,7 +7,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import {
-  openJobsDb, migrate, SCHEMA_VERSION, getSource, companyNorm, titleNorm, setCompanyIndustry,
+  openJobsDb, migrate, SCHEMA_VERSION, getSource, companyNorm, titleNorm, setCompanyIndustry, setCompanyFacts,
   findKnown, findDuplicate, insertJob, touchJob, promoteJob, skipJob, getJob, getJd,
   addKeyword, listKeywords, findKeyword, setKeywordEnabled, removeKeyword, enabledKeywords,
   addLocation, enabledLocations, seedFromConfig, startRun, recordKeywordRun, linkJobKeyword, jobStats,
@@ -76,8 +76,11 @@ test('migration v3: company_industry column; insertJob stores it; setCompanyIndu
   assert.equal(getJob(db, b).company_industry, 'Staffing and Recruiting');
   assert.equal(getJob(db, c).company_industry, 'Staffing and Recruiting');
   db.exec('PRAGMA user_version = 2');
-  migrate(db); // column already there: no error
-  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 3);
+  migrate(db); // columns already there: no error
+  assert.equal(db.prepare('PRAGMA user_version').get().user_version, SCHEMA_VERSION);
+  assert.equal(setCompanyFacts(db, companyNorm('Instaffo'), { industry: 'Other', size: '51-200' }), 1);
+  assert.equal(getJob(db, a).company_industry, 'Staffing and Recruiting'); // never overwritten
+  assert.equal(getJob(db, a).company_size, '51-200');
 });
 
 test('empty start: no jobs; LinkedIn window seeded from last-run.json', async () => {

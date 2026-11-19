@@ -261,7 +261,8 @@ Decisions 7–11, 15, 17 and open questions 12–14, 16 in the plan. Prompt, sch
 ### 4.7 Follow-ups from the eval (not started; need the user's answers)
 - [x] Question 19: "German B2 minimum" counts as required (user decision 2026-11-19). Rule now names CEFR B1–C2; labels added for #11, #36, #45; eval 38/38; #11 and #36 re-screened (now German required, 2.6 and 1.9). #45 Instaffo stays "a plus": its template says B1-B2 but the company text says German "isn't required".
 - [x] Question 20 (2026-11-19): no name list; company industry from the job page's "About the company" box (schema v3 `company_industry`, read in the JD fetch). Staffing and Recruiting / Human Resources Services → agency in code. `--backfill-industry` (tested on 3 companies: BDO Accounting, OpenAI Research Services, NetCologne Telecommunications) and `jobs-screen.mjs --rescore` (0 changes without new industries).
-- [ ] Backfill the other 97 stored companies (~97 LinkedIn pages), then `--rescore`.
+- [x] Company size from the same box ("51-200 employees" → `jobs.company_size`, schema v4). Shortlist shows Industry and Size columns.
+- [ ] Backfill all 100 stored companies (industry + size), then `--rescore`.
 - [ ] Optional: steady the score — ask for required skills only, at most 8, from the requirements section; re-measure the spread.
 
 ### 4.6 Remove L1 — done 2026-11-19 (early: 4.5 compares against stored rows, not the code)

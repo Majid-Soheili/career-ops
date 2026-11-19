@@ -327,3 +327,11 @@ test('an agency industry sets the agency flag and penalty; details keep Haiku\'s
   // Rescoring from stored details gives the same row.
   assert.deepEqual(screenRowI(agency.details, 'Python job', cv, { industry: 'Staffing and Recruiting' }), agency);
 });
+
+test('parseCompanySize reads "N-M employees" / "N+ employees"', async () => {
+  const { parseCompanySize } = await import('../lib/linkedin-search.mjs');
+  assert.equal(parseCompanySize('Follow\n\nStaffing and Recruiting\n\n • \n\n51-200 employees\n\n • \n\n163 on LinkedIn'), '51-200');
+  assert.equal(parseCompanySize('Human Resources Services\n•\n10,001+ employees\n•'), '10,001+');
+  assert.equal(parseCompanySize('10001+ employees'), '10001+');
+  assert.equal(parseCompanySize('Follow\nAccounting'), '');
+});

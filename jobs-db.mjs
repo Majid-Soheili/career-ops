@@ -167,6 +167,7 @@ async function cmdJobs(cmd, pos, flags, { db, root }) {
       if (flags.json) {
         out(JSON.stringify(rows.map((r, i) => ({
           n: i + 1, id: r.id, source: r.source, company: r.company, title: r.title, location: r.location, url: r.url,
+          industry: r.company_industry || null, size: r.company_size || null,
           score: r.screen_score, flags: r.screen_flags, reason: r.screen_reason, stage: r.stage, new: !!(newSince && r.first_seen >= newSince),
         })), null, 2));
         return 0;
@@ -175,7 +176,7 @@ async function cmdJobs(cmd, pos, flags, { db, root }) {
       rows.forEach((r, i) => {
         const isNew = newSince && r.first_seen >= newSince ? ' 🆕' : '';
         const f = (r.screen_flags || []).length ? `  [${r.screen_flags.join(', ')}]` : '';
-        out(`${String(i + 1).padStart(3)}. #${r.id}${isNew}  ${r.screen_score ?? '—'}  ${r.company} | ${r.title}${f}`);
+        out(`${String(i + 1).padStart(3)}. #${r.id}${isNew}  ${r.screen_score ?? '—'}  ${r.company}${r.company_industry ? ` (${r.company_industry}${r.company_size ? `, ${r.company_size}` : ''})` : ''} | ${r.title}${f}`);
       });
       out(`\n${rows.length} position(s). Table: ${path.replace(root + '/', '')}`);
       return 0;
