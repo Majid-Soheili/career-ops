@@ -361,6 +361,14 @@ answering yes after a scan or by running the evaluation command (see "Commands" 
 
 - Input: jobs the user picked, promoted with `node jobs-db.mjs promote <id>`. Promotion writes the `data/pipeline.md` line and the
   `jds/linkedin-{id}.md` file; nothing else reaches `pipeline.md`.
+- **Eligibility gate (decision 21, in code):** only jobs whose latest Haiku screen has
+  `german_required = false` **and** `agency = false` can be evaluated. `promote` refuses the
+  rest (prints the flag and its quote) unless `--force`; `shortlist --eligible` lists only
+  eligible ones, and `linkedin-eval` offers only those. Unscreened / `screen_failed` jobs are
+  not eligible until screened.
+- **JD from the DB, 0 tokens to fetch:** `promote` writes `jd.text` from SQLite to
+  `jds/linkedin-{id}.md`; the evaluation reads that file — no LinkedIn page, no WebFetch.
+  (The agent still reads the JD itself to evaluate it; that part cannot be zero.)
 - **Concise variant**: pass the L2 facts (language, German, agency, must-have skills) into the
   evaluation so the agent does not recompute them. Report keeps the required parts
   (header with URL + Legitimacy + Verification, archived JD, Machine Summary) but blocks
@@ -465,7 +473,8 @@ Decided 2026-11-19:
 10. Call flags: temp dir + `--safe-mode` + own `--system-prompt` + `--json-schema` + `--effort low`; still no API key.
 11. L1 code removed now, not after the eval: the eval compares against the stored L1 rows, so it does not need the code (git history keeps it).
 15. Prompt slimmed: no brief / CV sent; output only the 9 extraction fields; no fit, verdict or skill matching from Haiku.
-17. `german_required` = explicit level stated only (fluent / very good / business / C1 / C2 / native). A posting written in German with no stated level is **not** required; it shows as `jd_language = de`, a separate fact. A true German flag needs a non-empty quote.
+17. `german_required` = explicit level stated only (fluent / very good / good / business / native, or a CEFR level B1–C2; B2 added by decision 19). A posting written in German with no stated level is **not** required; it shows as `jd_language = de`, a separate fact. A true German flag needs a non-empty quote.
+21. L3 only for eligible jobs: latest screen `german_required = false` and `agency = false`; enforced in `promote` (override `--force`), `shortlist --eligible`, `linkedin-eval`. JD comes from the DB via the `jds/` file, never re-fetched.
 
 Still open (recommendation in brackets):
 6. `jobs.db` location: `data/jobs/jobs.db` (gitignored user data) assumed unless changed. [keep]
@@ -473,6 +482,6 @@ Still open (recommendation in brackets):
 13. Very long JDs: cap the text sent or send whole? [cap at 12,000 chars, marked `[cut]`; German / agency statements sit early or in the requirements block, and a cut quote still passes the evidence check]
 14. Default jobs per run (`--limit`)? [100 = 20 calls]
 16. Score without a model fit? [in code, 0–5: `1 + 4 × (matched + 1) / (total + 2)` where total = `must_have_skills` and matched = those also in `extractSkills(cv.md)` (both through the `skill-extract.mjs` vocabulary, so "LLMs" and "LLM" match); minus 1.5 for `german_required`, minus 1.0 for `agency`; `german_nice` and `jd_language = de` shown as flags only]
-19. Does "German B2 minimum" count as `german_required`? Today only fluent / very good / business / C1 / C2 / native do (decision 17); 2 of 135 jobs say B2. [yes, if you do not have B2 German: it is still a hard requirement]
+19. ~~Does "German B2 minimum" count as `german_required`?~~ **Decided 2026-11-19: yes** (the user does not have B2 German). The prompt rule now names CEFR levels B1–C2; DHL #11 and SIV.AG #36 re-screened as required; eval 38/38.
 20. Agencies known by name but not by text (Instaffo, Findr, SoTalent, Pyramid: 8 of 135): a short list of agency company names checked in code? [yes, user-editable, in `config/profile.yml` or a small `data/jobs` file; a name lookup is a fact, not a text judgment]
 18. Next platform after LinkedIn (StepStone? Indeed? XING?) — only affects the order of later adapters.

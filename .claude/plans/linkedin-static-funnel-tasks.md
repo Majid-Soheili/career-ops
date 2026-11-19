@@ -259,7 +259,7 @@ Decisions 7–11, 15, 17 and open questions 12–14, 16 in the plan. Prompt, sch
 - [x] `--compare-l1` on the 135: German required 127 same; Haiku right on all 6 it added (L1 missed "Ausgezeichnete Kommunikationsfähigkeiten in Englisch und Deutsch", ICEYE "native level speaker", SAP's English sentence…); the 2 only L1 flagged say German **B2** minimum (open question 19). Agency: Haiku added 5 real ones (Randstad "für einen renommierten Kunden", AI Futures); L1 had 8 by company name only (Instaffo ×5, Findr, SoTalent, Pyramid) whose text never says "our client" (open question 20).
 
 ### 4.7 Follow-ups from the eval (not started; need the user's answers)
-- [ ] Question 19: does "German B2 minimum" count as required? If yes, add B2 to the `german_required` rule in the system prompt and re-run the eval.
+- [x] Question 19: "German B2 minimum" counts as required (user decision 2026-11-19). Rule now names CEFR B1–C2; labels added for #11, #36, #45; eval 38/38; #11 and #36 re-screened (now German required, 2.6 and 1.9). #45 Instaffo stays "a plus": its template says B1-B2 but the company text says German "isn't required".
 - [ ] Question 20: known-agency company names (Instaffo, Findr, SoTalent, Pyramid…) as a small list in code / user config, setting `agency` without the model?
 - [ ] Optional: steady the score — ask for required skills only, at most 8, from the requirements section; re-measure the spread.
 
@@ -288,6 +288,10 @@ Decisions 7–11, 15, 17 and open questions 12–14, 16 in the plan. Prompt, sch
 - [ ] Keep the existing login, `--check` and Block G rules.
 
 ### 5.3 `/career-ops linkedin-eval` (new `modes/linkedin-eval.md`)
+- [ ] Gate (decision 21) in `lib/jobs-db.mjs`: `isEligible(job)` = latest screen exists, `german_required = false`, `agency = false`. `promote` refuses ineligible ids with the reason + quote; `--force` overrides.
+- [ ] `shortlist --eligible`; `linkedin-eval` with no argument lists only eligible jobs, and with ids skips ineligible ones (prints why).
+- [ ] Evaluation reads only `jds/linkedin-{id}.md` (written by `promote` from `jd.text`); no LinkedIn open / WebFetch for the JD.
+- [ ] Tests: promote refuses german-required / agency / unscreened; `--force` passes; eligible job writes the JD file from the DB.
 - [ ] No argument → `node jobs-db.mjs shortlist` → ask which.
 - [ ] With numbers or ids → for each, one at a time: skip if already evaluated (print its
   report) → `promote` → liveness rule (phase 3) → concise `oferta` → report + tracker TSV →
