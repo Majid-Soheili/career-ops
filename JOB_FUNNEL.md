@@ -15,15 +15,15 @@ L3  Evaluate   /career-ops linkedin-eval   full report, only for jobs you pick
 
 ## Daily use
 
-| You want to… | Run |
-|---|---|
-| Find, screen and rank today's new jobs | `/career-ops linkedin-scan` (or `node jobs-funnel.mjs`) |
-| See what is open right now | `node jobs-db.mjs shortlist`, or open `data/jobs/shortlist.md` |
-| See what one run found | `data/jobs/shortlists/{date}_{time}.md` |
-| Look at one job | `node jobs-db.mjs show <id>` |
-| Fully evaluate jobs you picked | `/career-ops linkedin-eval <id> <id> …` |
-| Pick from a list first | `/career-ops linkedin-eval` (no ids) |
-| Never see a job again | `node jobs-db.mjs skip <id> --reason "…"` |
+| You want to…                           | Run                                                            |
+|----------------------------------------|----------------------------------------------------------------|
+| Find, screen and rank today's new jobs | `/career-ops linkedin-scan` (or `node jobs-funnel.mjs`)        |
+| See what is open right now             | `node jobs-db.mjs shortlist`, or open `data/jobs/shortlist.md` |
+| See what one run found                 | `data/jobs/shortlists/{date}_{time}.md`                        |
+| Look at one job                        | `node jobs-db.mjs show <id>`                                   |
+| Fully evaluate jobs you picked         | `/career-ops linkedin-eval <id> <id> …`                        |
+| Pick from a list first                 | `/career-ops linkedin-eval` (no ids)                           |
+| Never see a job again                  | `node jobs-db.mjs skip <id> --reason "…"`                      |
 
 `<id>` is the job's number in the database (the ID column in the shortlist), not its LinkedIn number.
 
