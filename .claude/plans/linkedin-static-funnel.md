@@ -1,6 +1,6 @@
 # Plan: low-token job funnel (static → light LLM → concise eval), LinkedIn first
 
-Status: **plan only, not implemented.** Branch: `feature/linkedin-scan`. Written 2026-11-18; storage switched to SQLite the same day.
+Status: **step 1 implemented 2026-11-19** (see the task list); steps 2–6 not started. Branch: `feature/linkedin-scan`. Written 2026-11-18; storage switched to SQLite the same day.
 Step-by-step build list: `.claude/plans/linkedin-static-funnel-tasks.md`.
 
 ## Problem
@@ -130,6 +130,8 @@ CREATE TABLE jobs (
   stage         TEXT NOT NULL,             -- new | duplicate | prescored | screened | evaluated | skipped
   dup_of        INTEGER REFERENCES jobs(id),
   dup_reason    TEXT,                      -- id | company+title+date
+  skip_reason   TEXT,                      -- expired | the user's reason (stage = skipped)
+  promoted_at   TEXT,                      -- set by `promote`; makes it idempotent
   report        TEXT, eval_score REAL, eval_at TEXT,
   UNIQUE (source, source_job_id)
 );

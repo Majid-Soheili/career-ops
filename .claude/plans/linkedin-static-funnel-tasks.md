@@ -1,7 +1,7 @@
 # Tasks: low-token job funnel (LinkedIn first)
 
 Companion to `.claude/plans/linkedin-static-funnel.md` (the design). This file is the
-step-by-step build list. Branch: `feature/linkedin-scan`. Status: **not started**.
+step-by-step build list. Branch: `feature/linkedin-scan`. Status: **phases 0–1 done 2026-11-19** (verified with two real LinkedIn runs).
 
 Rules for every task:
 - Tick the box when the code **and** its tests pass (`node --test tests/<file>`), then run
@@ -15,12 +15,13 @@ Rules for every task:
 
 ## Phase 0 — Prepare (≈15 min)
 
-- [ ] **0.1 Commit the pending headless change.** `scan-linkedin.mjs` has an uncommitted
+- [x] **0.1 Commit the pending headless change.** `scan-linkedin.mjs` has an uncommitted
   "headless by default, `--headed` flag" change. Run `node --test tests/scan-linkedin.test.mjs`,
   then commit it alone (`fix(linkedin-scan): headless by default, add --headed`).
-- [ ] **0.2 Commit the plan files** (`.claude/plans/linkedin-static-funnel*.md`).
-- [ ] **0.3 Baseline.** Run `node test-all.mjs` and note any already-failing tests, so later
-  phases are not blamed for them.
+- [x] **0.2 Commit the plan files** (`.claude/plans/linkedin-static-funnel*.md`).
+- [x] **0.3 Baseline.** Run `node test-all.mjs` and note any already-failing tests, so later
+  phases are not blamed for them. → 22489 passed, 1 failed: `tests/audit-portals-exit.test.mjs`
+  (pre-existing; it prints a warning because `.env` sits in the code folder).
 
 ---
 
@@ -30,41 +31,42 @@ Goal: every scanned job goes into `data/jobs/jobs.db`; a second scan the same da
 pages; nothing is written to `pipeline.md` at scan time.
 
 ### 1.1 Shared SQLite loader
-- [ ] Move `loadSqlite()` (`tracker.mjs:173`) into a new `lib/sqlite.mjs`
+- [x] Move `loadSqlite()` (`tracker.mjs:173`) into a new `lib/sqlite.mjs`
   (`export async function loadDatabaseSync()`): silences the experimental warning, clear error
   on Node < 22.13.
-- [ ] `tracker.mjs` imports it from there (behaviour unchanged).
-- [ ] Test: `tests/tracker*.test.mjs` still pass.
+- [x] `tracker.mjs` imports it from there (behaviour unchanged).
+- Built: `lib/sqlite.mjs` returns `null` instead of throwing; each caller prints its own message.
+- [x] Test: `tests/tracker*.test.mjs` still pass.
 
 ### 1.2 Schema and open (`lib/jobs-db.mjs`)
-- [ ] `openJobsDb({ path })`: default `{DATA_ROOT}/data/jobs/jobs.db`, creates `data/jobs/`,
+- [x] `openJobsDb({ path })`: default `{DATA_ROOT}/data/jobs/jobs.db`, creates `data/jobs/`,
   `PRAGMA foreign_keys = ON`, `busy_timeout = 5000`, `journal_mode = WAL`.
-- [ ] Migration runner on `PRAGMA user_version`: v1 = the full schema from the plan
+- [x] Migration runner on `PRAGMA user_version`: v1 = the full schema from the plan
   (`sources`, `jobs`, `jd`, `screens`, `runs`, `keywords`, `locations`, `keyword_runs`,
   `job_keywords`, indexes, `latest_screen` view).
-- [ ] On first open, insert the `linkedin` source row (`kind = aggregator`, `needs_login = 1`)
+- [x] On first open, insert the `linkedin` source row (`kind = aggregator`, `needs_login = 1`)
   and **seed `last_run_at` from `data/.linkedin/last-run.json`** if that file exists.
-- [ ] Test `tests/jobs-db-schema.test.mjs`: opens twice without error (idempotent migration);
+- [x] Test `tests/jobs-db-schema.test.mjs`: opens twice without error (idempotent migration);
   `user_version = 1`; linkedin row exists; `last_run_at` copied from a fixture `last-run.json`;
   no file → `last_run_at` NULL.
 
 ### 1.3 Normalizers
-- [ ] `companyNorm(name)` = `normalizeCompany()` from `tracker-utils.mjs`.
-- [ ] `titleNorm(title)`: lowercase, strip gender tags (`(m/w/d)`, `(w/m/d)`, `(f/m/x)`,
+- [x] `companyNorm(name)` = `normalizeCompany()` from `tracker-utils.mjs`.
+- [x] `titleNorm(title)`: lowercase, strip gender tags (`(m/w/d)`, `(w/m/d)`, `(f/m/x)`,
   `(all genders)`, `(m/f/d)`…), strip punctuation except `+#`, collapse spaces.
-- [ ] `urlKey(url)` = `normalizeUrl()` from `url-key.mjs`.
-- [ ] Test: fixture table of 15+ real titles/companies from `data/evaluation-checklist.md`.
+- [x] `urlKey(url)` = `normalizeUrl()` from `url-key.mjs`.
+- [x] Test: fixture table of 15+ real titles/companies from `data/evaluation-checklist.md`.
 
 ### 1.4 Duplicate check
-- [ ] `findKnown(db, { source, source_job_id, url_key })` → existing row by platform id or URL.
-- [ ] `findDuplicate(db, { company_norm, title_norm, posted_at }, dedupDays = 30)`: the one
+- [x] `findKnown(db, { source, source_job_id, url_key })` → existing row by platform id or URL.
+- [x] `findDuplicate(db, { company_norm, title_norm, posted_at }, dedupDays = 30)`: the one
   query from the plan
   (`COALESCE(posted_at, first_seen) >= date(?, '-' || ? || ' days')`, reference date = card's
   `posted_at` or today). Returns the oldest matching row.
-- [ ] `insertJob(db, card, detail, { stage, dup_of, dup_reason })` + `insertJd()` +
+- [x] `insertJob(db, card, detail, { stage, dup_of, dup_reason })` + `insertJd()` +
   `linkJobKeyword()` in one transaction.
-- [ ] `touchJob(db, id)` updates `last_seen` for an already-known id.
-- [ ] Test `tests/jobs-db-dedup.test.mjs`:
+- [x] `touchJob(db, id)` updates `last_seen` for an already-known id.
+- [x] Test `tests/jobs-db-dedup.test.mjs`:
   - same company + title 10 days apart → duplicate;
   - 40 days apart → new position;
   - different platform, same company + title → duplicate;
@@ -73,58 +75,80 @@ pages; nothing is written to `pipeline.md` at scan time.
   - same platform id → "known", not inserted twice.
 
 ### 1.5 Keywords and locations
-- [ ] Data functions in `lib/jobs-db.mjs`: `listKeywords`, `addKeyword`, `setKeywordEnabled`,
+- [x] Data functions in `lib/jobs-db.mjs`: `listKeywords`, `addKeyword`, `setKeywordEnabled`,
   `removeKeyword`, `enabledKeywords(source)` (source-specific + `NULL`, ordered by `priority`,
   capped by `max_keywords`), same set for locations.
-- [ ] `seedKeywords(db, portals, profile)`: uses `resolveLinkedinConfig()`
+- [x] `seedKeywords(db, portals, profile)`: uses `resolveLinkedinConfig()`
   (`lib/linkedin-search.mjs:139`) to get today's keywords and locations (with geoId);
   `origin = seed:portals` or `seed:profile`; running it twice adds nothing.
-- [ ] Test: seed idempotent; `"AI Engineer"` vs `"ai engineer"` rejected as duplicate
+- [x] Test: seed idempotent; `"AI Engineer"` vs `"ai engineer"` rejected as duplicate
   (also with `source = NULL`); disabled keyword not returned by `enabledKeywords`.
 
 ### 1.6 CLI `jobs-db.mjs` (part 1)
-- [ ] `keywords list|add|enable|disable|remove|seed|import|export`
-- [ ] `locations list|add|disable`
-- [ ] `stats [--source S]` (counts per stage and source), `show <id>` (row + JD head + screens)
-- [ ] `promote <id>`, `skip <id> --reason …` (promotion writes `jds/linkedin-{id}.md` from the
+- [x] `keywords list|add|enable|disable|remove|seed|import|export`
+- [x] `locations list|add|disable`
+- [x] `stats [--source S]` (counts per stage and source), `show <id>` (row + JD head + screens)
+- [x] `promote <id>`, `skip <id> --reason …` (promotion writes `jds/linkedin-{id}.md` from the
   `jd` table and appends the `data/pipeline.md` line with the existing `pipelineNote()`)
-- [ ] `export --tsv [--source S]`
-- [ ] `--help` text for every command.
-- [ ] Test `tests/jobs-db-cli.test.mjs` (spawn with a temp `CAREER_OPS_ROOT`): each command's
+- [x] `export --tsv [--source S]`
+- [x] `--help` text for every command.
+- [x] Test `tests/jobs-db-cli.test.mjs` (spawn with a temp `CAREER_OPS_ROOT`): each command's
   exit code and output; `promote` writes exactly one pipeline line and one JD file; running
   `promote` twice does not add a second line.
 
 ### 1.7 Refactor `scan-linkedin.mjs` into the adapter shape
-- [ ] Split into `search(keyword, location, config)` → cards and `readJob(card)` → detail
+- [x] Split into `search(keyword, location, config)` → cards and `readJob(card)` → detail
   (reuse `scrapeResultsPage()`, `readJobPage()`, `cardToOffer()`, `cleanDescription()`).
   Login, browser and `--check` code stay as they are.
-- [ ] New scan loop: keywords × locations **from the DB** (stop with a clear message if none
+- [x] New scan loop: keywords × locations **from the DB** (stop with a clear message if none
   are enabled: "run `node jobs-db.mjs keywords seed`") → per card:
   1. admission gate (seen / blacklist / title / location) — unchanged pre-filter;
   2. `findKnown` → `touchJob`, no page;
   3. `findDuplicate` → insert with `stage = duplicate`, no page;
   4. otherwise `readJob` → insert job + JD + `live` + `live_checked_at`, `stage = new`.
-- [ ] Record `runs` and `keyword_runs` rows (cards, new, duplicates, filtered, pages opened).
-- [ ] Date window reads/writes `sources.last_run_at` (keep writing `last-run.json` too for one
+- [x] Record `runs` and `keyword_runs` rows (cards, new, duplicates, filtered, pages opened).
+- [x] Date window reads/writes `sources.last_run_at` (keep writing `last-run.json` too for one
   release so an older checkout still works).
-- [ ] Keep appending `scan-history.tsv`. **Remove the `pipeline.md` append and the JD file
+- [x] Keep appending `scan-history.tsv`. **Remove the `pipeline.md` append and the JD file
   write at scan time** (both move to `promote`).
-- [ ] `--plan` and `--dry-run` read from the DB; `--dry-run` writes nothing.
-- [ ] Update `tests/scan-linkedin.test.mjs`: stubbed `search`/`readJob`; asserts no
+- [x] `--plan` and `--dry-run` read from the DB; `--dry-run` writes nothing.
+- [x] Update `tests/scan-linkedin.test.mjs`: stubbed `search`/`readJob`; asserts no
   `pipeline.md` write, duplicate card never calls `readJob`, refuses with no keywords.
 
 ### 1.8 Docs and data contract
-- [ ] `DATA_CONTRACT.md`: one fork-only line, `data/jobs/jobs.db` (jobs, JDs, keywords).
-- [ ] `AGENTS.md` main-files table: update the `scan-linkedin.mjs` row; add `jobs-db.mjs`.
-- [ ] `modes/linkedin-scan.md`: interim note that the scan now fills the DB and jobs reach
+- [x] `DATA_CONTRACT.md`: one fork-only line, `data/jobs/jobs.db` (jobs, JDs, keywords).
+- [x] `AGENTS.md` main-files table: update the `scan-linkedin.mjs` row; add `jobs-db.mjs`.
+- [x] `modes/linkedin-scan.md`: interim note that the scan now fills the DB and jobs reach
   `pipeline.md` only via `promote` (full rewrite comes in phase 5).
 
+### Built differently from the plan (phase 1)
+- `jobs` has two extra columns: `skip_reason` (why a job is `skipped`: `expired` or the
+  user's reason) and `promoted_at` (makes `promote` idempotent).
+- The scan loop is platform-neutral in `lib/jobs-scan.mjs` (`runSourceScan`);
+  `scan-linkedin.mjs` only supplies the LinkedIn adapter. Tests: `tests/jobs-scan.test.mjs`.
+- Duplicate check runs after the gate and the age filter (filtered cards are never stored),
+  and also catches two new cards with the same company + title in one run.
+- Expired jobs are stored with `stage = skipped`, `skip_reason = expired`, so they are not
+  reopened. Jobs over `max_details` are not stored, and then the date window is not moved
+  forward, so the next run picks them up.
+- `keywords seed` copies every keyword (ignoring `max_keywords`); `max_keywords` caps the
+  searches per run, in priority order.
+- `promote` also clears a `duplicate` or `skipped` mark. `mark-evaluated` stays in phase 5.
+- Interim `modes/linkedin-scan.md`: after the scan the agent asks which #ids to evaluate and
+  promotes only those (full rewrite in phase 5).
+- Tests: `tests/jobs-db.test.mjs`, `tests/jobs-scan.test.mjs`, `tests/jobs-db-cli.test.mjs`,
+  and new cases in `tests/scan-linkedin.test.mjs`.
+
 ### 1.9 Phase 1 acceptance (manual, real account, headless)
-- [ ] `node jobs-db.mjs keywords seed` → keywords listed.
-- [ ] `node scan-linkedin.mjs --plan` → searches from the DB, window from 2026-11-14.
-- [ ] `node scan-linkedin.mjs` → new rows in `jobs`, `pipeline.md` unchanged.
-- [ ] Run it again immediately → **0 job pages opened**, 0 new rows.
-- [ ] `node test-all.mjs` green.
+- [x] `node jobs-db.mjs keywords seed` → keywords listed.
+- [x] `node scan-linkedin.mjs --plan` → searches from the DB, window from 2026-11-14.
+- [x] `node scan-linkedin.mjs` → new rows in `jobs`, `pipeline.md` unchanged.
+- [x] Run it again immediately → **0 job pages opened**, 0 new rows.
+- [x] `node test-all.mjs`: all new tests pass; only the pre-existing `audit-portals-exit` failure remains (see 0.3).
+- Result 2026-11-19, run 1: 1,000 cards / 395 distinct, 29 duplicates (no page), 100 pages →
+  100 new jobs with JD, 46 over the cap, window kept at 2026-11-14. Run 2: 128 already in DB
+  (0 pages), 11 duplicates, 35 pages → 35 new; window moved to 2026-11-19. `pipeline.md`
+  untouched both times.
 
 ---
 
