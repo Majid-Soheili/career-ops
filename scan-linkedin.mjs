@@ -409,6 +409,8 @@ async function runCheck(rawUrl, { headless, record }) {
  * scan: opens the newest job page of each company missing either (one page per
  * company) and sets them on all that company's jobs. Run `jobs-screen.mjs --rescore` after.
  */
+const BACKFILL_MAX_EMPTY_IN_A_ROW = 5;
+
 async function runIndustryBackfill({ headless, limit }) {
   const db = await openJobsDb({ path: jobsDbPath(DATA_ROOT), dataRoot: DATA_ROOT });
   const companies = db.prepare(`
@@ -422,13 +424,20 @@ async function runIndustryBackfill({ headless, limit }) {
   if (!todo.length) { db.close(); return; }
   const { browser, context, page } = await openBrowser({ headless });
   let found = 0;
+  let emptyInARow = 0;
   try {
     await ensureLoggedIn(page, { headless });
     for (const [i, c] of todo.entries()) {
       const { industry, size } = await readJobPage(page, c.url);
       const n = setCompanyFacts(db, c.company_norm, { industry, size });
       if (industry) found++;
+      emptyInARow = industry || size ? 0 : emptyInARow + 1;
       console.log(`  [${i + 1}/${todo.length}] ${c.company}: ${industry || '(no industry)'} · ${size ? `${size} employees` : '(no size)'}${n > 1 ? ` (${n} jobs)` : ''}`);
+      // Many empty pages in a row = LinkedIn is throttling, not missing boxes: stop, run again later.
+      if (emptyInARow >= BACKFILL_MAX_EMPTY_IN_A_ROW) {
+        console.log(`  Stopped: ${emptyInARow} pages in a row without the company box (LinkedIn may be throttling). Run again later.`);
+        break;
+      }
       await pause(2.5, 5);
     }
   } finally {
