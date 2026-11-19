@@ -296,3 +296,34 @@ test('CLI: --help, bad --limit, dry run prints the prompt and sends nothing', as
   assert.match(dry.stdout, /Nothing was sent/);
   assert.doesNotMatch(dry.stderr, /CALLED/);
 });
+
+// ── company industry → agency (plan decision 20) ──
+import { parseCompanyIndustry } from '../lib/linkedin-search.mjs';
+import { agencyIndustry, screenRow as screenRowI, cvProfile as cvProfileI } from '../lib/screen-check.mjs';
+
+test('parseCompanyIndustry reads the industry line of "About the company"', () => {
+  const box = 'About the company\n\nInstaffo\n\n28,845 followers\n\nFollow\n\nStaffing and Recruiting\n\n • \n\n51-200 employees\n\n • \n\n163 on LinkedIn\n\nInstaffo is…';
+  assert.equal(parseCompanyIndustry(box), 'Staffing and Recruiting');
+  assert.equal(parseCompanyIndustry('About the company\n\nX\n\nFollow\n\n51-200 employees'), '');
+  assert.equal(parseCompanyIndustry(''), '');
+  assert.equal(parseCompanyIndustry('About the company\nRandstad\n83,433 followers\nFollowing\nHuman Resources Services\n•\n10001+ employees'), 'Human Resources Services');
+});
+
+test('an agency industry sets the agency flag and penalty; details keep Haiku\'s own answer', () => {
+  assert.equal(agencyIndustry('Staffing and Recruiting'), true);
+  assert.equal(agencyIndustry('human resources services'), true);
+  assert.equal(agencyIndustry('Software Development'), false);
+  assert.equal(agencyIndustry(null), false);
+  const cv = cvProfileI('Python');
+  const fields = { id: 1, jd_language: 'en', german_required: false, german_nice: false, german_evidence: '', agency: false, agency_evidence: '', seniority: 'senior', must_have_skills: ['Python'] };
+  const plain = screenRowI(fields, 'Python job', cv, { industry: 'Software Development' });
+  const agency = screenRowI(fields, 'Python job', cv, { industry: 'Staffing and Recruiting' });
+  assert.ok(!plain.flags.includes('agency'));
+  assert.ok(agency.flags.includes('agency'));
+  assert.equal(Math.round((plain.score - agency.score) * 10) / 10, 1);
+  assert.match(agency.reason, /agency \(Staffing and Recruiting\)/);
+  assert.equal(agency.details.agency, false);
+  assert.equal(agency.details.agency_by_industry, true);
+  // Rescoring from stored details gives the same row.
+  assert.deepEqual(screenRowI(agency.details, 'Python job', cv, { industry: 'Staffing and Recruiting' }), agency);
+});

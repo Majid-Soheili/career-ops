@@ -31,6 +31,8 @@
  *   node scan-linkedin.mjs --dry-run       # scan, but write nothing
  *   node scan-linkedin.mjs --login         # only sign in and save the session
  *   node scan-linkedin.mjs --check <url>   # is this LinkedIn job still open? (JSON)
+ *   node scan-linkedin.mjs --backfill-industry [--limit N]
+ *                                          # company industry for stored jobs: one page per company
  */
 
 import { chromium } from 'playwright';
@@ -61,6 +63,7 @@ import {
   cleanDescription,
   parsePostedAgo,
   parseWorkplaceType,
+  parseCompanyIndustry,
   linkedinJobId,
   jobUrl,
   PAGE_SIZE,
@@ -68,6 +71,7 @@ import {
 } from './lib/linkedin-search.mjs';
 import {
   openJobsDb, jobsDbPath, getSource, setSourceLastRun, enabledKeywords, enabledLocations, DEFAULT_DEDUP_DAYS,
+  setCompanyIndustry,
 } from './lib/jobs-db.mjs';
 import { runSourceScan } from './lib/jobs-scan.mjs';
 
@@ -84,8 +88,8 @@ const CHECKPOINT_TIMEOUT_MS = 180_000;
 
 // ── Args ─────────────────────────────────────────────────────────────
 
-const KNOWN_FLAGS = ['--dry-run', '--plan', '--login', '--check', '--no-record', '--days', '--max-pages', '--max-details', '--headless', '--headed', '--help', '-h'];
-const VALUE_FLAGS = ['--check', '--days', '--max-pages', '--max-details'];
+const KNOWN_FLAGS = ['--dry-run', '--plan', '--login', '--check', '--no-record', '--backfill-industry', '--limit', '--days', '--max-pages', '--max-details', '--headless', '--headed', '--help', '-h'];
+const VALUE_FLAGS = ['--check', '--days', '--max-pages', '--max-details', '--limit'];
 
 const USAGE = `Usage:
   node scan-linkedin.mjs                   # scan LinkedIn into the job database (data/jobs/jobs.db)
@@ -93,6 +97,7 @@ const USAGE = `Usage:
   node scan-linkedin.mjs --dry-run         # scan, but write nothing
   node scan-linkedin.mjs --login           # sign in (solve any checkpoint in the window) and save the session
   node scan-linkedin.mjs --check <url>     # live check of one LinkedIn job (JSON); --no-record skips scan-history
+  node scan-linkedin.mjs --backfill-industry [--limit N]  # company industry for stored jobs (one page per company)
   Options: --days N (force the date window) --max-pages N --max-details N
            --headed (show the browser window; default is headless, --login is always headed)`;
 
@@ -294,12 +299,15 @@ async function searchOne(page, { keyword, location, geoId, distanceKm, windowS, 
 // ── Job page (port of mslinked/details.py) ──────────────────────────
 
 const ABOUT_JOB = '[componentkey^="JobDetails_AboutTheJob_"]';
+// "About the company" below the JD: name, followers, industry, size.
+const ABOUT_COMPANY = '[componentkey^="JobDetails_AboutTheCompany_"]';
 
 // Reads only this job: the header above "About the job" and the JD itself.
 // Apply controls are taken from before the JD in document order, so the
 // "similar jobs" cards further down cannot make a closed job look open.
-const extractJobPage = (aboutSelector) => {
+const extractJobPage = ([aboutSelector, companySelector]) => {
   const about = document.querySelector(aboutSelector);
+  const company = document.querySelector(companySelector);
   const main = document.querySelector('main') || document.body;
   const mainText = main.innerText || '';
   const cut = mainText.indexOf('About the job');
@@ -314,6 +322,7 @@ const extractJobPage = (aboutSelector) => {
     header,
     description: about ? (about.innerText || about.textContent) : null,
     applyControls,
+    aboutCompany: company ? company.innerText : '',
     finalUrl: location.href,
   };
 };
@@ -341,7 +350,14 @@ async function readJobPage(page, url) {
   } catch {
     loaded = false;
   }
-  const raw = await page.evaluate(extractJobPage, ABOUT_JOB);
+  if (loaded) {
+    // The company box sits below the JD and renders late; one short wait, no retry.
+    try {
+      await page.mouse.wheel(0, 3000);
+      await page.waitForFunction((sel) => /employees/i.test(document.querySelector(sel)?.innerText || ''), ABOUT_COMPANY, { timeout: 6_000 });
+    } catch { /* no industry: the job is still stored */ }
+  }
+  const raw = await page.evaluate(extractJobPage, [ABOUT_JOB, ABOUT_COMPANY]);
   const description = cleanDescription(raw.description);
   const verdict = classifyLiveness({
     status,
@@ -354,7 +370,7 @@ async function readJobPage(page, url) {
   if (!loaded && verdict.result === 'expired' && verdict.code !== 'expired_body' && verdict.code !== 'http_gone') {
     return { description: '', header: raw.header, verdict: { result: 'uncertain', code: 'jd_not_loaded', reason: 'job description did not render' } };
   }
-  return { description, header: raw.header, verdict };
+  return { description, header: raw.header, industry: parseCompanyIndustry(raw.aboutCompany), verdict };
 }
 
 // ── --check <url> ────────────────────────────────────────────────────
@@ -383,6 +399,42 @@ async function runCheck(rawUrl, { headless, record }) {
   }
   console.log(JSON.stringify({ ...result, recorded }, null, 2));
   process.exit(result.result === 'active' ? 0 : 1);
+}
+
+// ── --backfill-industry ──────────────────────────────────────────────
+
+/**
+ * Company industry for jobs stored before it was read during the scan: opens
+ * the newest job page of each company that has none (one page per company),
+ * and sets it on all that company's jobs. Run `jobs-screen.mjs --rescore` after.
+ */
+async function runIndustryBackfill({ headless, limit }) {
+  const db = await openJobsDb({ path: jobsDbPath(DATA_ROOT), dataRoot: DATA_ROOT });
+  const companies = db.prepare(`
+    SELECT company_norm, company, url FROM jobs j
+    WHERE source = 'linkedin' AND company_industry IS NULL
+      AND id = (SELECT MAX(id) FROM jobs k WHERE k.company_norm = j.company_norm AND k.source = 'linkedin' AND k.company_industry IS NULL)
+    ORDER BY id`).all();
+  const todo = Number.isInteger(limit) && limit > 0 ? companies.slice(0, limit) : companies;
+  console.log(`Company industry: ${companies.length} compan${companies.length === 1 ? 'y' : 'ies'} without one; opening ${todo.length} page(s).`);
+  if (!todo.length) { db.close(); return; }
+  const { browser, context, page } = await openBrowser({ headless });
+  let found = 0;
+  try {
+    await ensureLoggedIn(page, { headless });
+    for (const [i, c] of todo.entries()) {
+      const { industry } = await readJobPage(page, c.url);
+      const n = industry ? setCompanyIndustry(db, c.company_norm, industry) : 0;
+      if (industry) found++;
+      console.log(`  [${i + 1}/${todo.length}] ${c.company}: ${industry || '(not shown)'}${n > 1 ? ` (${n} jobs)` : ''}`);
+      await pause(2.5, 5);
+    }
+  } finally {
+    await context.close();
+    await browser.close();
+    db.close();
+  }
+  console.log(`Found ${found}/${todo.length}. Next: node jobs-screen.mjs --rescore`);
 }
 
 // ── Scan ─────────────────────────────────────────────────────────────
@@ -435,10 +487,11 @@ function linkedinAdapter(page, { windowS, cfg, now }) {
       return { cards: offers, pages };
     },
     async readJob(card) {
-      const { description, header, verdict } = await readJobPage(page, card.url);
+      const { description, header, industry, verdict } = await readJobPage(page, card.url);
       await pause(2.5, 5);
       return {
         live: verdict.result,
+        companyIndustry: industry || null,
         jdText: description || null,
         workplace: parseWorkplaceType(header),
         applicants: (String(header || '').match(/[^·\n]*\b(?:applicants?|clicked apply)\b[^·\n]*/i)?.[0] || '').trim(),
@@ -541,6 +594,11 @@ async function main() {
       process.exit(2);
     }
     return runCheck(url, { headless, record: !hasFlag(args, '--no-record') });
+  }
+
+  if (hasFlag(args, '--backfill-industry')) {
+    const limit = hasFlag(args, '--limit') ? safeIntFlag(flagValue(args, '--limit'), null) : null;
+    return runIndustryBackfill({ headless, limit });
   }
 
   if (hasFlag(args, '--login')) {

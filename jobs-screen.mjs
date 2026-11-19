@@ -20,6 +20,7 @@
  *   node jobs-screen.mjs --eval data/jobs/screen-eval.jsonl [--shuffle]
  *                                           # accuracy against hand labels; writes nothing
  *   node jobs-screen.mjs --compare-l1       # Haiku vs the stored old L1 flags; no call
+ *   node jobs-screen.mjs --rescore          # recompute score / flags from stored answers (cv.md, industry); no call
  *   node jobs-screen.mjs --json             # machine-readable summary
  */
 
@@ -28,7 +29,7 @@ import { join } from 'path';
 import { getCareerOpsRoot } from './path-resolver.mjs';
 import { isMainModule } from './lib/is-main-module.mjs';
 import { flagValue, hasFlag, validateFlags, safeIntFlag } from './lib/cli-flags.mjs';
-import { openJobsDb, jobsDbPath, jobsAtStage, recordScreen, startRun, finishRun, transaction } from './lib/jobs-db.mjs';
+import { openJobsDb, jobsDbPath, jobsAtStage, recordScreen, startRun, finishRun, transaction, latestHaikuScreens, updateScreen } from './lib/jobs-db.mjs';
 import { SYSTEM_PROMPT, SCREEN_SCHEMA, BATCH_SIZE, batchMessage } from './lib/screen-prompt.mjs';
 import { checkBatch, cvProfile, screenRow } from './lib/screen-check.mjs';
 import { callHaiku } from './lib/screen-call.mjs';
@@ -38,11 +39,12 @@ export const DEFAULT_LIMIT = 100;
 /** Stop the run after this many failed calls in a row (CLI down, rate limit…). */
 export const MAX_CALL_ERRORS_IN_A_ROW = 3;
 
-const KNOWN_FLAGS = ['--limit', '--source', '--dry-run', '--json', '--eval', '--shuffle', '--compare-l1', '--help', '-h'];
+const KNOWN_FLAGS = ['--limit', '--source', '--dry-run', '--json', '--eval', '--shuffle', '--compare-l1', '--rescore', '--help', '-h'];
 const VALUE_FLAGS = ['--limit', '--source', '--eval'];
 const USAGE = `Usage: node jobs-screen.mjs [--limit N] [--source S] [--dry-run] [--json]
        node jobs-screen.mjs --eval <labels.jsonl> [--shuffle] [--json]
        node jobs-screen.mjs --compare-l1 [--json]
+       node jobs-screen.mjs --rescore [--json]   (recompute scores from stored answers; no call)
   Haiku reads every new job in data/jobs/jobs.db (5 per \`claude -p\` call, your own login);
   code checks the answers and computes the score. Default --limit ${DEFAULT_LIMIT}.`;
 
@@ -129,7 +131,7 @@ export function runScreen(db, { cv, call = callHaiku, source = null, limit = DEF
   const stats = screenJobs(jobs, {
     call, cv, progress,
     accept: (job, fields, share) => {
-      const row = screenRow(fields, job.jd_text, cv);
+      const row = screenRow(fields, job.jd_text, cv, { industry: job.company_industry });
       const stored = recordScreen(db, job.id, { level: 'haiku', ...row, ...share }, { fromStage: 'new', nextStage: 'screened', now: now() });
       if (!stored) return;
       for (const f of row.flags) flagCounts[f] = (flagCounts[f] || 0) + 1;
@@ -150,6 +152,31 @@ export function runScreen(db, { cv, call = callHaiku, source = null, limit = DEF
     runId, waiting: withJd.length, noJd: all.length - withJd.length, sent: jobs.length,
     screened, failed, flagCounts, left: withJd.length - screened.length, ...stats,
   };
+}
+
+// ── --rescore: zero tokens ──
+
+/**
+ * Recompute score, flags and reason of every job's latest Haiku screen from
+ * the stored answer, the current cv.md and the company industry. No call.
+ * Returns the jobs whose score or flags changed.
+ */
+export function rescoreScreens(db, { cv }) {
+  const changed = [];
+  transaction(db, () => {
+    for (const r of latestHaikuScreens(db)) {
+      let old;
+      try { old = JSON.parse(r.details || '{}'); } catch { continue; }
+      if (typeof old.german_evidence !== 'string') continue;
+      const prev = db.prepare('SELECT score, flags FROM screens WHERE id = ?').get(r.screen_id);
+      const row = screenRow(old, r.jd_text || '', cv, { industry: r.company_industry });
+      updateScreen(db, r.screen_id, row);
+      if (prev.score !== row.score || prev.flags !== JSON.stringify(row.flags)) {
+        changed.push({ id: r.id, company: r.company, title: r.title, from: prev.score, to: row.score, flags: row.flags });
+      }
+    }
+  });
+  return changed;
 }
 
 // ── --eval: accuracy against hand labels, writes nothing ──
@@ -297,6 +324,16 @@ async function main(args) {
     if (!cv) {
       console.error('Error: cv.md not found in the data root; the score needs it.');
       return 1;
+    }
+
+    if (hasFlag(args, '--rescore')) {
+      const changed = rescoreScreens(db, { cv });
+      const shortlist = writeShortlist(db, root, { source });
+      if (json) { console.log(JSON.stringify({ changed, shortlist: shortlist.path }, null, 2)); return 0; }
+      console.log(`Rescore: ${changed.length} job(s) changed (no call)`);
+      for (const c of changed) console.log(`  #${c.id} ${c.company} | ${c.title}: ${c.from} → ${c.to} [${c.flags.join(', ')}]`);
+      console.log(`Shortlist: ${shortlist.rows.length} position(s) → ${shortlist.path.replace(root + '/', '')}`);
+      return 0;
     }
 
     if (hasFlag(args, '--dry-run')) {

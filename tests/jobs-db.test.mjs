@@ -7,7 +7,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import {
-  openJobsDb, migrate, SCHEMA_VERSION, getSource, companyNorm, titleNorm,
+  openJobsDb, migrate, SCHEMA_VERSION, getSource, companyNorm, titleNorm, setCompanyIndustry,
   findKnown, findDuplicate, insertJob, touchJob, promoteJob, skipJob, getJob, getJd,
   addKeyword, listKeywords, findKeyword, setKeywordEnabled, removeKeyword, enabledKeywords,
   addLocation, enabledLocations, seedFromConfig, startRun, recordKeywordRun, linkJobKeyword, jobStats,
@@ -61,9 +61,23 @@ test('migration v2: jobs left at the dropped `prescored` stage go back to `new`,
   db.prepare(`INSERT INTO screens (job_id, level, score, flags, created_at) VALUES (?, 'prescore', 4.2, '[]', 'x')`).run(id);
   db.exec('PRAGMA user_version = 1');
   migrate(db);
-  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 2);
+  assert.equal(db.prepare('PRAGMA user_version').get().user_version, SCHEMA_VERSION);
   assert.equal(getJob(db, id).stage, 'new');
   assert.equal(db.prepare(`SELECT COUNT(*) AS n FROM screens WHERE level = 'prescore'`).get().n, 1);
+});
+
+test('migration v3: company_industry column; insertJob stores it; setCompanyIndustry fills one company', async () => {
+  const db = await memDb();
+  const a = insertJob(db, job({ sourceJobId: 81, company: 'Instaffo', companyIndustry: 'Staffing and Recruiting' }), { now: T0 });
+  const b = insertJob(db, job({ sourceJobId: 82, company: 'Findr', title: 'Other role' }), { now: T0 });
+  const c = insertJob(db, job({ sourceJobId: 83, company: 'Findr', title: 'Third role' }), { now: T0 });
+  assert.equal(getJob(db, a).company_industry, 'Staffing and Recruiting');
+  assert.equal(setCompanyIndustry(db, companyNorm('Findr'), 'Staffing and Recruiting'), 2);
+  assert.equal(getJob(db, b).company_industry, 'Staffing and Recruiting');
+  assert.equal(getJob(db, c).company_industry, 'Staffing and Recruiting');
+  db.exec('PRAGMA user_version = 2');
+  migrate(db); // column already there: no error
+  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 3);
 });
 
 test('empty start: no jobs; LinkedIn window seeded from last-run.json', async () => {
