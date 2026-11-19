@@ -72,6 +72,7 @@ import { parseStatusLog, foldObservations } from './funnel-velocity.mjs';
 import { isMainModule } from './lib/is-main-module.mjs';
 import { validateFlags } from './lib/cli-flags.mjs';
 import { escapeFormulaCell } from './lib/tsv-formula-escape.mjs';
+import { loadDatabaseSync } from './lib/sqlite.mjs';
 
 /**
  * Where the derived SQLite index lives for a given tracker.
@@ -171,24 +172,11 @@ const EVENT_SOURCES = { ledger: 'ledger', tracker: 'tracker', sync: 'sync' };
 // ── node:sqlite loading ─────────────────────────────────────────────
 
 async function loadSqlite(ctx) {
-  // node:sqlite is stable in behavior but still flagged experimental in some
-  // Node lines — silence only that one warning, leave everything else alone.
-  const origEmit = process.emitWarning;
-  process.emitWarning = (warning, ...args) => {
-    const text = typeof warning === 'string' ? warning : warning?.message || '';
-    if (text.includes('SQLite is an experimental feature')) return;
-    return origEmit.call(process, warning, ...args);
-  };
-  try {
-    const { DatabaseSync } = await import('node:sqlite');
-    return DatabaseSync;
-  } catch {
-    ctx.error('Error: node:sqlite is not available. tracker.mjs needs Node >= 22.13 (you are on ' + process.version + ').');
-    ctx.error('The markdown tracker keeps working without it — the index is optional.');
-    throw new TrackerExit(1);
-  } finally {
-    process.emitWarning = origEmit; // the warning fires at import time — safe to restore here
-  }
+  const DatabaseSync = await loadDatabaseSync();
+  if (DatabaseSync) return DatabaseSync;
+  ctx.error('Error: node:sqlite is not available. tracker.mjs needs Node >= 22.13 (you are on ' + process.version + ').');
+  ctx.error('The markdown tracker keeps working without it — the index is optional.');
+  throw new TrackerExit(1);
 }
 
 export function openDb(DatabaseSync, path = defaultDbPath()) {
