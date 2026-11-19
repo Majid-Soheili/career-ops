@@ -80,7 +80,7 @@ const CHECKPOINT_TIMEOUT_MS = 180_000;
 
 // ── Args ─────────────────────────────────────────────────────────────
 
-const KNOWN_FLAGS = ['--dry-run', '--plan', '--login', '--check', '--no-record', '--days', '--max-pages', '--max-details', '--headless', '--help', '-h'];
+const KNOWN_FLAGS = ['--dry-run', '--plan', '--login', '--check', '--no-record', '--days', '--max-pages', '--max-details', '--headless', '--headed', '--help', '-h'];
 const VALUE_FLAGS = ['--check', '--days', '--max-pages', '--max-details'];
 
 const USAGE = `Usage:
@@ -89,7 +89,8 @@ const USAGE = `Usage:
   node scan-linkedin.mjs --dry-run         # scan, but write nothing
   node scan-linkedin.mjs --login           # sign in (solve any checkpoint in the window) and save the session
   node scan-linkedin.mjs --check <url>     # live check of one LinkedIn job (JSON); --no-record skips scan-history
-  Options: --days N (force the date window) --max-pages N --max-details N --headless`;
+  Options: --days N (force the date window) --max-pages N --max-details N
+           --headed (show the browser window; default is headless, --login is always headed)`;
 
 const args = process.argv.slice(2);
 
@@ -525,7 +526,10 @@ async function runScan(cfg, portals, { headless, dryRun, days }) {
 
 async function main() {
   await loadEnv();
-  const headless = hasFlag(args, '--headless');
+  // Headless (invisible) by default so scans and checks don't open windows
+  // over the user's work. --headed shows the browser; --login is always
+  // headed because the user may have to solve a checkpoint there.
+  const headless = !hasFlag(args, '--headed') && !hasFlag(args, '--login');
 
   if (hasFlag(args, '--check')) {
     const url = flagValue(args, '--check');
