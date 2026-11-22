@@ -222,7 +222,7 @@ test('--plan reads keywords from the DB; the window starts at the last pre-DB ru
   const r = run(root, 'scan-linkedin.mjs', '--plan');
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stdout, /Keywords \(1, from data\/jobs\/jobs\.db\): LLMOps/);
-  assert.match(r.stdout, /last run 2026-11-14T21:22:30\.013Z/);
+  assert.match(r.stdout, /last complete search 2026-11-14T21:22:30\.013Z/);
   assert.equal(existsSyncFs(joinPath(root, 'data', 'pipeline.md')), false);
 });
 

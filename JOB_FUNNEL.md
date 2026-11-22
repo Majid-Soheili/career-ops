@@ -5,13 +5,25 @@
 The funnel finds new LinkedIn jobs, has Haiku read them, ranks them, and evaluates fully only the jobs you pick.
 
 ```
-L0  Scan       scan-linkedin.mjs   LinkedIn → data/jobs/jobs.db      no model
+L0  Scan       scan-linkedin.mjs   LinkedIn → data/jobs/jobs.db      no model, page budget
 L2  Screen     jobs-screen.mjs     Haiku reads each new job          ~2,600 tokens per job
     Shortlist  jobs-db.mjs         data/jobs/shortlist.md            no model
 L3  Evaluate   /career-ops linkedin-eval   full report, only for jobs you pick
 ```
 
 `jobs-funnel.mjs` runs the first three steps in one go. Nothing is ever evaluated, and nothing reaches `data/pipeline.md`, unless you ask.
+
+## The daily rhythm and the page budget
+
+LinkedIn is read in small chunks, never in one long run. You start a run whenever you like (`/career-ops linkedin-scan`); each run continues where the last one stopped:
+
+1. **Job pages first.** Up to 10 job pages of jobs stored without a JD: the JD, whether the job is open, and the company's industry and size. Haiku screens a job once its JD is in.
+2. **Then the search, once a day,** with what the budget has left: result pages only (8 keywords × up to 5 pages). Every new job is stored with title, company and location, without its JD; the next run reads its page. Duplicates (same company + title within 30 days) are caught here, before any job page. A search day cut short continues with the searches not yet done today.
+3. **Limits** (`portals.yml` → `linkedin_search.budget`): 30 page loads per rolling hour, 120 per day, only 08:00–21:00, at least 45 minutes between chunks, 8–20 s between job pages, 30–90 s between searches. Every page load is logged in `data/jobs/jobs.db`, so the limits hold across separate runs.
+4. **Checkpoints.** A chunk that hits a limit stops cleanly. The next chunk picks up where it stopped: today's searches not yet done, then the jobs still without a JD. The date window moves forward only when all of the day's searches are done.
+5. **Cool-down.** If LinkedIn ends the session, nothing touches LinkedIn for 12 hours. If a headless chunk cannot sign in, nothing runs until you run `node scan-linkedin.mjs --login`.
+
+Run `/career-ops linkedin-scan` (or `node jobs-funnel.mjs`) as often as you like. A run that isn't allowed yet exits at once with "Not now: … Next allowed: 14:20" and loads nothing. `node scan-linkedin.mjs --plan` shows the budget used, today's searches left, the jobs waiting for their page, and when the next chunk may run.
 
 ## Daily use
 
@@ -60,24 +72,26 @@ node jobs-funnel.mjs --headed         # show the scan's browser window
 node jobs-funnel.mjs --json
 ```
 
-It prints progress while it runs (one line per search, per job page, per Haiku call), then a short summary. The full scan output goes to `data/jobs/logs/`. Running it twice in a row costs nothing the second time: known jobs are skipped before any page opens, and only `new` jobs are screened.
+Each call runs one scan chunk (the daily search, or a chunk of job pages, or nothing when the budget says not now), then screens the jobs whose JD is in, then rewrites the shortlist. "New positions" in the summary are the jobs screened in this run. It prints progress while it runs, then a short summary. The full scan output goes to `data/jobs/logs/`.
 
 ### `scan-linkedin.mjs` — L0, LinkedIn into the database
 
 ```
-node scan-linkedin.mjs --plan          # keywords × locations and date window; no LinkedIn request
-node scan-linkedin.mjs                 # scan (headless)
-node scan-linkedin.mjs --dry-run --max-pages 1 --max-details 5   # small test, writes nothing
+node scan-linkedin.mjs --plan          # keywords, window, budget, what is left today; no LinkedIn request
+node scan-linkedin.mjs                 # one chunk: today's search if not done, else job pages (headless)
+node scan-linkedin.mjs --search        # the daily search only (resumes today's search)
+node scan-linkedin.mjs --details [--limit N]   # one chunk of job pages (JD + company facts)
+node scan-linkedin.mjs --dry-run --max-pages 1   # small search test, writes nothing (pages still count)
 node scan-linkedin.mjs --login         # sign in once in a visible window, save the session
 node scan-linkedin.mjs --check <url>   # is this LinkedIn job still open? (JSON)
 node scan-linkedin.mjs --backfill-industry [--limit N]   # company industry + size for older jobs
-node scan-linkedin.mjs --refetch-jd [--limit N]          # read the JD again for new jobs stored without one
 ```
 
-- Searches only jobs posted since the last complete run.
+- The search covers jobs posted since the last complete search day.
 - Skips jobs already in the database, and stores same company + title within 30 days as a duplicate, both before opening a page.
 - From each job page it stores the JD, whether the job is open, and the company's industry and size.
-- Options: `--days N` (force the window), `--max-pages N`, `--max-details N`, `--headed`.
+- `--search` / `--details` skip only the gap between chunks; the caps, active hours and cool-down still apply. Exit code 3 = not allowed now.
+- Options: `--days N` (force the window), `--max-pages N`, `--headed`.
 
 ### `jobs-screen.mjs` — L2, Haiku screen
 
@@ -150,8 +164,10 @@ node jobs-db.mjs locations add "Germany" --geo-id 101282230 [--distance-km N]
 |---|---|
 | `No saved LinkedIn session` | `node scan-linkedin.mjs --login` once |
 | `LinkedIn asked for verification` | `node scan-linkedin.mjs --login`, complete it in the window |
-| `STOPPED: LinkedIn ended the session` | LinkedIn logged you out mid-run (often with a bot check). Wait a few hours, then `node scan-linkedin.mjs --login`, then `node scan-linkedin.mjs --refetch-jd` and `node jobs-screen.mjs`. The date window does not move, so the next scan covers the same period |
-| `no job description read from any of N pages` | the run counts as incomplete (window not moved); usually the same logout, or a new LinkedIn layout |
+| `STOPPED: LinkedIn ended the session` | LinkedIn logged you out mid-run (often with a bot check). LinkedIn is now on a 12-hour cool-down; every LinkedIn command refuses until then. After it, `node scan-linkedin.mjs --login`; the next chunks continue where they stopped |
+| `Not now: … Next allowed: …` | a limit (hour, day, active hours, gap, cool-down) says wait; nothing was loaded. Normal |
+| `sign-in needed: run node scan-linkedin.mjs --login` | a headless chunk could not sign in; chunks stay paused until you sign in |
+| `no job description read from any of N pages` | usually a logout, or a new LinkedIn layout; the jobs stay waiting for their page |
 | `Stopped early` (screen) | Haiku calls failed; the jobs stay `new` and the next run retries them |
 | Backfill `Stopped: 5 pages in a row without the company box` | LinkedIn is slowing you down; run again later |
 | `not eligible — …` on promote | the reason and quote are shown; `--force` only if you really want it |

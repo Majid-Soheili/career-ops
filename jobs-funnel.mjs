@@ -4,7 +4,10 @@
  * jobs-funnel.mjs — the whole job funnel in one command (fork-only, branch
  * feature/linkedin-scan): scan → Haiku screen → shortlist.
  *
- *   L0  scan each enabled source into data/jobs/jobs.db (scan-linkedin.mjs; no model)
+ *   L0  one scan chunk per enabled source (scan-linkedin.mjs; no model): LinkedIn
+ *       searches once a day (result pages only), later chunks read job pages
+ *       (JD + company) within the page budget; "not allowed now" (exit 3) is
+ *       a normal outcome, not a problem
  *   L2  jobs-screen: Haiku reads every new job (5 per call, your own Claude login)
  *   →   data/jobs/shortlist.md (current state: every open position), plus a dated
  *       snapshot of this run's new positions in data/jobs/shortlists/{date}_{time}.md,
@@ -51,7 +54,10 @@ const USAGE = `Usage: node jobs-funnel.mjs [--source S] [--skip-scan] [--skip-sc
 
 // Scanner lines worth showing while it runs: login, one per search, one per
 // job page, errors. Everything else (and these) goes to the log file.
-const PROGRESS_LINE = /^\s*(?:\d+ search\(es\)|Search \d+\/\d+|→|\d+ new job|No new jobs|Job \d+:|LinkedIn:|ERROR|SKIPPED|Stopped|Fatal|Error)/;
+const PROGRESS_LINE = /^\s*(?:\d+ search\(es\)|Search \d+\/\d+|Search:|→|\d+ new job|No new jobs|Job \d+[:/]|Job pages:|Page budget|Not now|Nothing to do|Cool-down|LinkedIn:|ERROR|SKIPPED|STOPPED|Stopped|Fatal|Error)/;
+
+/** Exit code of a scanner chunk that was not allowed to run now (budget, active hours, cool-down). */
+export const SCAN_NOT_NOW = 3;
 
 /** The scanner line to show as progress (trimmed), or null to keep it in the log only. */
 export function scanProgressLine(line) {
@@ -119,14 +125,18 @@ export async function runFunnel(db, root, { source = null, skipScan = false, ski
     header(`Scan ${sources.join(', ') || '(no source)'} — no model; log in data/jobs/logs/`);
     for (const s of sources) {
       const res = await (scan ? scan(s) : spawnScanner(root, s, { headed, progress: (l) => progress(`  ${l}`) }));
-      const run = db.prepare(`SELECT * FROM runs WHERE kind = 'scan' AND source = ? AND started_at >= ? ORDER BY id DESC LIMIT 1`).get(s, startedAt) || null;
-      const errors = run?.errors ? JSON.parse(run.errors) : [];
+      const runs = db.prepare(`SELECT * FROM runs WHERE kind IN ('scan', 'search', 'details') AND source = ? AND started_at >= ? ORDER BY id`).all(s, startedAt);
+      const sum = (k, kind = null) => runs.filter((r) => !kind || r.kind === kind).reduce((n, r) => n + (r[k] || 0), 0);
+      const errors = runs.flatMap((r) => (r.errors ? JSON.parse(r.errors) : []));
+      const notNow = res.code === SCAN_NOT_NOW ? (res.tail || []).map((l) => l.trim()).find((l) => /^(Not now|Stopped|STOPPED)/.test(l)) || 'not allowed now' : null;
       summary.scans.push({
         source: s, code: res.code, log: res.log || null,
-        cards: run?.cards ?? 0, newJobs: run?.new_jobs ?? 0, duplicates: run?.duplicates ?? 0, pagesOpened: run?.pages_opened ?? 0,
-        errors: errors.length,
+        kinds: [...new Set(runs.map((r) => r.kind))],
+        cards: sum('cards'), newJobs: sum('new_jobs', 'search') + sum('new_jobs', 'scan'), duplicates: sum('duplicates'),
+        pagesOpened: sum('pages_opened'), jdStored: sum('new_jobs', 'details'),
+        errors: errors.length, notNow,
       });
-      if (res.code !== 0) summary.problems.push(`${s} scan exited ${res.code}${res.tail?.length ? `:\n    ${res.tail.slice(-5).join('\n    ')}` : ''}${res.log ? `\n    full log: ${res.log}` : ''}`);
+      if (res.code !== 0 && res.code !== SCAN_NOT_NOW) summary.problems.push(`${s} scan exited ${res.code}${res.tail?.length ? `:\n    ${res.tail.slice(-5).join('\n    ')}` : ''}${res.log ? `\n    full log: ${res.log}` : ''}`);
     }
   }
 
@@ -154,7 +164,8 @@ export async function runFunnel(db, root, { source = null, skipScan = false, ski
     ? db.prepare(`SELECT started_at FROM runs WHERE kind = 'scan' AND finished_at IS NOT NULL ORDER BY id DESC LIMIT 1`).get()
     : { started_at: startedAt };
   const since = sinceRow?.started_at || '9999';
-  summary.newRows = shortlistRows(db, { source, onlyNewSince: since }).map((x) => ({
+  // New positions = the ones screened in this run (a job's JD can arrive hours after its search).
+  summary.newRows = shortlistRows(db, skipScan ? { source, onlyNewSince: since } : { source, onlyScreenedSince: startedAt }).map((x) => ({
     id: x.id, company: x.company, title: x.title, location: x.location, industry: x.company_industry || null, size: x.company_size || null,
     score: x.screen_score, flags: x.screen_flags, reason: x.screen_reason, eligible: x.eligible, ineligibleReason: x.ineligible_reason || null,
   }));
@@ -163,7 +174,7 @@ export async function runFunnel(db, root, { source = null, skipScan = false, ski
 
   // A dated record of what this run found; shortlist.md keeps changing, this does not.
   if (!skipScan) {
-    const rows = shortlistRows(db, { source, onlyNewSince: startedAt });
+    const rows = shortlistRows(db, { source, onlyScreenedSince: startedAt });
     const stamp = startedAt.slice(0, 16).replace('T', '_').replace(':', '');
     const dir = join(root, 'data', 'jobs', 'shortlists');
     mkdirSync(dir, { recursive: true });
@@ -179,7 +190,11 @@ export async function runFunnel(db, root, { source = null, skipScan = false, ski
 export function renderSummary(s, root = '') {
   const lines = [];
   for (const sc of s.scans) {
-    lines.push(`Scan ${sc.source}: ${sc.newJobs} new · ${sc.duplicates} duplicates · ${sc.pagesOpened} pages opened · ${sc.cards} result cards${sc.errors ? ` · ${sc.errors} search error(s)` : ''}`);
+    const what = sc.kinds?.includes('details') && !sc.kinds.includes('search') && !sc.kinds.includes('scan')
+      ? `job pages — ${sc.jdStored} JD stored · ${sc.pagesOpened} pages opened`
+      : `${sc.newJobs} new · ${sc.duplicates} duplicates · ${sc.cards} result cards${sc.jdStored ? ` · ${sc.jdStored} JD stored` : ''} · ${sc.pagesOpened} job pages opened`;
+    const ran = sc.kinds?.length > 0;
+    lines.push(`Scan ${sc.source}: ${ran ? what : `nothing loaded — ${sc.notNow || 'nothing to do'}`}${ran && sc.notNow ? ` · then stopped: ${sc.notNow}` : ''}${sc.errors && !sc.notNow ? ` · ${sc.errors} error(s)` : ''}`);
   }
   if (s.screen) {
     const sc = s.screen;

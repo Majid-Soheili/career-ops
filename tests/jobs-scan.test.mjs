@@ -175,3 +175,39 @@ test('pages that never give a JD make the run incomplete (error recorded)', asyn
   assert.equal(r.noJd, 3);
   assert.match(r.errors.map((e) => e.error).join(), /no job description read from any of 3 pages/);
 });
+
+test('search only: new jobs stored without JD and without opening a page; duplicates still detected', async () => {
+  const db = await setup();
+  insertJob(db, { source: 'linkedin', sourceJobId: '900', url: 'https://www.linkedin.com/jobs/view/900/', company: 'Acme GmbH', title: 'AI Engineer', postedAt: T0 - 3 * DAY, stage: 'new' }, { now: T0 - 3 * DAY });
+  const a = stubAdapter({ 'AI Engineer': [card(401, 'Acme GmbH', 'AI Engineer'), card(402, 'Beta AG', 'LLM Engineer')] });
+  const r = await run(db, a, { searchOnly: true, runKind: 'search' });
+  assert.equal(a.reads.length, 0, 'no job page opened');
+  assert.equal(r.inserted.length, 1);
+  assert.equal(r.duplicates.length, 1);
+  assert.equal(r.pagesOpened, 0);
+  const job = db.prepare(`SELECT * FROM jobs WHERE source_job_id = '402'`).get();
+  assert.equal(job.stage, 'new');
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM jd WHERE job_id = ?').get(job.id).n, 0);
+  assert.equal(db.prepare('SELECT kind FROM runs').get().kind, 'search');
+  assert.equal(r.errors.length, 0, 'no "no JD read" error in search-only mode');
+});
+
+test('skipSearch skips searches already done; a search stopped by a fatal error is recorded with its error', async () => {
+  const db = await setup();
+  const searched = [];
+  const stopAt = Object.assign(new Error('page budget: 2 page(s) left'), { fatal: true, budget: true });
+  const r = await run(db, {
+    search: async (kw) => { searched.push(kw.keyword); if (kw.keyword === 'LLM Engineer') throw stopAt; return []; },
+    readJob: async () => ({}),
+  }, { searchOnly: true, runKind: 'search' });
+  assert.deepEqual(searched, ['AI Engineer', 'LLM Engineer']);
+  const rows = db.prepare('SELECT k.keyword, kr.error FROM keyword_runs kr JOIN keywords k ON k.id = kr.keyword_id ORDER BY k.keyword').all();
+  assert.deepEqual(rows.map((x) => [x.keyword, x.error]), [['AI Engineer', null], ['LLM Engineer', 'page budget: 2 page(s) left']]);
+  assert.equal(r.errors.length, 1);
+
+  const again = [];
+  const r2 = await run(db, { search: async (kw) => { again.push(kw.keyword); return []; }, readJob: async () => ({}) },
+    { searchOnly: true, runKind: 'search', skipSearch: (kw) => kw.keyword === 'AI Engineer' });
+  assert.deepEqual(again, ['LLM Engineer']);
+  assert.equal(r2.searchesSkipped, 1);
+});

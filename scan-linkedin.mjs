@@ -12,31 +12,41 @@
  *
  * Ported from the user's msLinked project (mslinked/auth.py, jobs.py, details.py).
  *
- * What it does (the LinkedIn adapter of the job database, lib/jobs-scan.mjs):
- *   1. Keywords and locations come from the job database (data/jobs/jobs.db),
- *      seeded once with `node jobs-db.mjs keywords seed`.
- *   2. Searches LinkedIn for jobs posted since the last run (first run: N days).
- *   3. Before opening any job page, skips jobs already in the database, what the
- *      shared admission gate drops (seen, blacklist, title, location), what
- *      max_posting_age_days drops, and stores same company + title from the
- *      past month as a duplicate.
- *   4. Opens each remaining job once: stores the JD and the live verdict
- *      (classifyLiveness on the job's own top card) in the database.
- *   5. Appends data/scan-history.tsv (source: linkedin). It does NOT write
- *      data/pipeline.md: a job goes to evaluation only via `jobs-db.mjs promote`.
+ * The daily rhythm (one chunk per call; run it every hour or so):
+ *   1. Search, once per local day: result pages only. Keywords and locations
+ *      come from the job database (data/jobs/jobs.db). Jobs already in the
+ *      database, what the admission gate drops (seen, blacklist, title,
+ *      location), what max_posting_age_days drops are skipped; same company +
+ *      title from the past month is stored as a duplicate; every other job is
+ *      stored at stage `new` with title, company and location, without a JD.
+ *      A search day cut short by the page budget resumes with the searches not
+ *      yet done today.
+ *   2. Details, the rest of the day: small chunks that open the job pages of
+ *      jobs stored without a JD and store the JD, the live verdict and the
+ *      company industry / size. A closed job is marked skipped.
+ *   Every page load is logged in the database and counted against the page
+ *   budget (portals.yml → linkedin_search.budget, lib/linkedin-budget.mjs):
+ *   a rolling per-hour cap, a per-day cap, active hours, a gap between chunks
+ *   and a wait between any two page loads. When LinkedIn ends the session the
+ *   source goes on cool-down for hours and every LinkedIn command refuses.
+ *   It appends data/scan-history.tsv (source: linkedin) and does NOT write
+ *   data/pipeline.md: a job goes to evaluation only via `jobs-db.mjs promote`.
  *
  * Usage:
- *   node scan-linkedin.mjs                 # scan into data/jobs/jobs.db
- *   node scan-linkedin.mjs --plan          # print keywords × locations and the window, no LinkedIn request
- *   node scan-linkedin.mjs --dry-run       # scan, but write nothing
+ *   node scan-linkedin.mjs                 # one chunk: today's search if not done, else job pages
+ *   node scan-linkedin.mjs --search        # the search part only (resumes today's search)
+ *   node scan-linkedin.mjs --details [--limit N]   # one chunk of job pages (JD + company)
+ *   node scan-linkedin.mjs --plan          # keywords × locations, window and budget, no LinkedIn request
+ *   node scan-linkedin.mjs --dry-run       # search, but write nothing
  *   node scan-linkedin.mjs --login         # only sign in and save the session
  *   node scan-linkedin.mjs --check <url>   # is this LinkedIn job still open? (JSON)
- *   node scan-linkedin.mjs --backfill-industry [--limit N]
- *   node scan-linkedin.mjs --refetch-jd [--limit N]   # JD for new jobs stored without one
- *                                          # company industry + size for stored jobs: one page per company
+ *   node scan-linkedin.mjs --backfill-industry [--limit N]   # company industry + size: one page per company
  */
 
 import { chromium } from 'playwright';
+import {
+  resolveBudget, chunkAllowed, pagesLeft, localDayStart, formatWhen, randomMs,
+} from './lib/linkedin-budget.mjs';
 import { readFileSync, writeFileSync, existsSync, mkdirSync, chmodSync } from 'fs';
 import { join } from 'path';
 import { loadYaml } from './lib/yaml-document.mjs';
@@ -74,6 +84,8 @@ import {
 import {
   openJobsDb, jobsDbPath, getSource, setSourceLastRun, enabledKeywords, enabledLocations, DEFAULT_DEDUP_DAYS,
   setCompanyFacts, findJobByUrl, setLive, setJd, jobsWithoutJd, skipJob,
+  recordPageLoad, pageLoadTimesSince, lastPageLoadAt, setCooldown, activeCooldown,
+  searchesDoneSince, searchFailuresSince, firstSearchRunSince, setJobDetails, startRun, finishRun,
 } from './lib/jobs-db.mjs';
 import { runSourceScan } from './lib/jobs-scan.mjs';
 
@@ -90,19 +102,22 @@ const CHECKPOINT_TIMEOUT_MS = 180_000;
 
 // ── Args ─────────────────────────────────────────────────────────────
 
-const KNOWN_FLAGS = ['--dry-run', '--plan', '--login', '--check', '--no-record', '--backfill-industry', '--refetch-jd', '--limit', '--days', '--max-pages', '--max-details', '--headless', '--headed', '--help', '-h'];
-const VALUE_FLAGS = ['--check', '--days', '--max-pages', '--max-details', '--limit'];
+const KNOWN_FLAGS = ['--dry-run', '--plan', '--login', '--check', '--no-record', '--backfill-industry', '--refetch-jd', '--search', '--details', '--limit', '--days', '--max-pages', '--headless', '--headed', '--help', '-h'];
+const VALUE_FLAGS = ['--check', '--days', '--max-pages', '--limit'];
 
 const USAGE = `Usage:
-  node scan-linkedin.mjs                   # scan LinkedIn into the job database (data/jobs/jobs.db)
-  node scan-linkedin.mjs --plan            # print keywords × locations and date window, no LinkedIn request
-  node scan-linkedin.mjs --dry-run         # scan, but write nothing
+  node scan-linkedin.mjs                   # one chunk: today's search if not done yet, else job pages (JD + company)
+  node scan-linkedin.mjs --search          # the daily search only (result pages; resumes where it stopped today)
+  node scan-linkedin.mjs --details [--limit N]  # one chunk of job pages for jobs stored without a JD
+  node scan-linkedin.mjs --plan            # keywords × locations, date window and page budget; no LinkedIn request
+  node scan-linkedin.mjs --dry-run         # search, but write nothing
   node scan-linkedin.mjs --login           # sign in (solve any checkpoint in the window) and save the session
   node scan-linkedin.mjs --check <url>     # live check of one LinkedIn job (JSON); --no-record skips scan-history
   node scan-linkedin.mjs --backfill-industry [--limit N]  # company industry and size for stored jobs (one page per company)
-  node scan-linkedin.mjs --refetch-jd [--limit N]         # read the JD again for new jobs stored without one
-  Options: --days N (force the date window) --max-pages N --max-details N
-           --headed (show the browser window; default is headless, --login is always headed)`;
+  Options: --days N (force the date window) --max-pages N
+           --headed (show the browser window; default is headless, --login is always headed)
+  Every page load counts against portals.yml → linkedin_search.budget (per hour, per day,
+  active hours, gap between chunks). --search / --details skip only the gap.`;
 
 const args = process.argv.slice(2);
 
@@ -110,6 +125,87 @@ const args = process.argv.slice(2);
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const pause = (lowS, highS) => sleep((lowS + Math.random() * (highS - lowS)) * 1000);
+const pauseIn = (range) => sleep(randomMs(range));
+
+// ── Page budget guard ────────────────────────────────────────────────
+//
+// Every LinkedIn page load goes through go(): it refuses during a cool-down or
+// over the per-hour / per-day cap, waits out the minimum gap since the last
+// load (also one made by another process), and logs the load in jobs.db.
+
+/** The page budget is used up (or the source is on cool-down). Fatal: the chunk stops cleanly. */
+export class BudgetError extends Error {
+  constructor(message, nextAt = null) {
+    super(message);
+    this.name = 'BudgetError';
+    this.fatal = true;
+    this.budget = true;
+    this.nextAt = nextAt;
+  }
+}
+
+let guard = null; // { db, budget, ignoreCooldown }
+
+async function openGuard({ ignoreCooldown = false } = {}) {
+  if (guard) return guard;
+  const db = await openJobsDb({ path: jobsDbPath(DATA_ROOT), dataRoot: DATA_ROOT });
+  guard = { db, budget: resolveBudget(readYamlIfExists(PORTALS_PATH)), ignoreCooldown };
+  return guard;
+}
+
+function closeGuard() {
+  guard?.db.close();
+  guard = null;
+}
+
+/** Page loads left right now, from the log. */
+function budgetLeft(now = Date.now()) {
+  const { db, budget } = guard;
+  return pagesLeft({
+    loadsToday: pageLoadTimesSince(db, 'linkedin', localDayStart(now)),
+    loadsLastHour: pageLoadTimesSince(db, 'linkedin', now - 3600_000),
+    budget, now,
+  });
+}
+
+/** May a chunk start? (cool-down, active hours, caps, gap) */
+function chunkCheck({ ignoreGap = false } = {}) {
+  const { db, budget } = guard;
+  const now = Date.now();
+  return chunkAllowed({
+    budget, now, ignoreGap,
+    cooldown: activeCooldown(db, 'linkedin', { now }),
+    lastLoadAt: lastPageLoadAt(db, 'linkedin'),
+    loadsToday: pageLoadTimesSince(db, 'linkedin', localDayStart(now)),
+    loadsLastHour: pageLoadTimesSince(db, 'linkedin', now - 3600_000),
+  });
+}
+
+async function go(page, url, kind, options = { waitUntil: 'domcontentloaded' }) {
+  if (guard) {
+    const { db, budget } = guard;
+    const now = Date.now();
+    const cd = activeCooldown(db, 'linkedin', { now });
+    if (cd && !guard.ignoreCooldown) throw new BudgetError(`LinkedIn is on cool-down until ${formatWhen(cd.until, now)}${cd.reason ? ` (${cd.reason})` : ''}`, cd.until);
+    const left = budgetLeft(now);
+    if (left.dayLeft <= 0) throw new BudgetError(`daily page cap reached (${left.dayUsed}/${budget.perDay})`, left.dayFreesAt);
+    if (left.hourLeft <= 0) throw new BudgetError(`hourly page cap reached (${left.hourUsed}/${budget.perHour})`, left.hourFreesAt);
+    const last = lastPageLoadAt(db, 'linkedin');
+    const wait = last == null ? 0 : last + budget.minGapSeconds * 1000 - now;
+    if (wait > 0) await sleep(wait + Math.random() * 1000);
+    recordPageLoad(db, 'linkedin', kind);
+  }
+  return page.goto(url, options);
+}
+
+/** Put LinkedIn on cool-down (no page loads) for budget.cooldownHours. */
+function startCooldown(reason) {
+  if (!guard) return null;
+  const until = Date.now() + guard.budget.cooldownHours * 3600_000;
+  const current = activeCooldown(guard.db, 'linkedin');
+  if (!current || current.until < until) setCooldown(guard.db, 'linkedin', until, reason);
+  return until;
+}
 
 function readYamlIfExists(path) {
   return existsSync(path) ? loadYaml(readFileSync(path, 'utf-8')) || {} : {};
@@ -175,7 +271,8 @@ async function assertSession(page) {
   const url = page.url();
   const title = await page.title().catch(() => '');
   if (/\/(uas\/login|login|authwall|checkpoint|challenge)\b/.test(new URL(url).pathname) || /just a moment/i.test(title) || !(await isLoggedIn(page))) {
-    throw new SessionLostError('LinkedIn ended the session (logged out or a bot check). Stopped; wait a while, then run `node scan-linkedin.mjs --login`.');
+    const until = startCooldown('LinkedIn ended the session');
+    throw new SessionLostError(`LinkedIn ended the session (logged out or a bot check). Stopped; no LinkedIn page loads until ${until ? formatWhen(until) : 'later'}, then run \`node scan-linkedin.mjs --login\`.`);
   }
 }
 
@@ -196,10 +293,11 @@ async function waitFor(predicate, timeoutMs, stepMs = 1000) {
 async function ensureLoggedIn(page, { headless }) {
   if (existsSync(STATE_FILE)) {
     try {
-      await page.goto(FEED_URL, { waitUntil: 'domcontentloaded' });
-    } catch {
+      await go(page, FEED_URL, 'feed');
+    } catch (err) {
+      if (err.budget) throw err;
       await pause(2, 4);
-      await page.goto(FEED_URL, { waitUntil: 'domcontentloaded' });
+      await go(page, FEED_URL, 'feed');
     }
     await pause(0.6, 1.6);
     if (await isLoggedIn(page)) {
@@ -209,13 +307,23 @@ async function ensureLoggedIn(page, { headless }) {
     console.log('  LinkedIn: saved session expired, signing in again.');
   }
 
-  await page.goto(LOGIN_URL, { waitUntil: 'domcontentloaded' });
+  await go(page, LOGIN_URL, 'login');
   await pause(0.6, 1.6);
   const username = process.env.LINKEDIN_USERNAME?.trim();
   const password = process.env.LINKEDIN_PASSWORD;
 
-  if (username && password) {
-    const user = page.locator('input[type=email]:visible, input#username:visible').first();
+  // LinkedIn sometimes shows a sign-in page without the email field (a
+  // "Welcome back" / saved-account page). Then the credentials can't be typed:
+  // fall back to the user signing in by hand instead of failing.
+  const user = page.locator('input[type=email]:visible, input#username:visible').first();
+  const hasForm = username && password
+    ? await user.waitFor({ state: 'visible', timeout: 8_000 }).then(() => true, () => false)
+    : false;
+
+  if (username && password && !hasForm) {
+    if (headless) { holdForLogin(); throw new Error('LinkedIn sign-in page has no email field to fill. Run `node scan-linkedin.mjs --login` (headed) and sign in there.'); }
+    console.log(`  LinkedIn: sign-in form not found — sign in yourself in the browser window (waiting up to ${CHECKPOINT_TIMEOUT_MS / 1000}s).`);
+  } else if (username && password) {
     const pass = page.locator('input[type=password]:visible').first();
     await user.click();
     await user.pressSequentially(username, { delay: 40 + Math.random() * 70 });
@@ -226,21 +334,40 @@ async function ensureLoggedIn(page, { headless }) {
     await pass.press('Enter');
     await waitFor(async () => (await isLoggedIn(page)) || isCheckpoint(page), 20_000);
   } else if (headless) {
+    holdForLogin();
     throw new Error('No saved LinkedIn session and no LINKEDIN_USERNAME / LINKEDIN_PASSWORD in .env. Run `node scan-linkedin.mjs --login` (headed) once.');
   } else {
     console.log(`  LinkedIn: no credentials in .env — sign in yourself in the browser window (waiting up to ${CHECKPOINT_TIMEOUT_MS / 1000}s).`);
   }
 
   if (!(await isLoggedIn(page))) {
-    if (headless) throw new Error('LinkedIn asked for verification. Run `node scan-linkedin.mjs --login` (headed) and complete it there.');
-    console.log(`  LinkedIn: verification needed — complete it in the browser window (waiting up to ${CHECKPOINT_TIMEOUT_MS / 1000}s).`);
+    if (headless) { holdForLogin(); throw new Error('LinkedIn asked for verification. Run `node scan-linkedin.mjs --login` (headed) and complete it there.'); }
+    if (!username || !password || hasForm) console.log(`  LinkedIn: verification needed — complete it in the browser window (waiting up to ${CHECKPOINT_TIMEOUT_MS / 1000}s).`);
     const ok = await waitFor(() => isLoggedIn(page), CHECKPOINT_TIMEOUT_MS, 2000);
     if (!ok) throw new Error('LinkedIn sign-in did not complete (bad credentials, or the checkpoint timed out).');
   }
 
+  await saveSession(page);
+  // A hold that only waited for this sign-in is over; a cool-down after LinkedIn ended the session is not.
+  if (guard) {
+    const cd = activeCooldown(guard.db, 'linkedin');
+    if (cd?.reason === SIGN_IN_NEEDED) setCooldown(guard.db, 'linkedin', null);
+  }
+  console.log(`  LinkedIn: signed in, session saved to ${STATE_FILE}`);
+}
+
+async function saveSession(page) {
   await page.context().storageState({ path: STATE_FILE });
   chmodSync(STATE_FILE, 0o600); // session cookies: owner-only
-  console.log(`  LinkedIn: signed in, session saved to ${STATE_FILE}`);
+}
+
+const SIGN_IN_NEEDED = 'sign-in needed: run node scan-linkedin.mjs --login';
+
+/** A headless run cannot sign in: no further chunk until the user runs --login (which lifts this hold). */
+function holdForLogin() {
+  if (!guard) return;
+  const cd = activeCooldown(guard.db, 'linkedin');
+  if (!cd) setCooldown(guard.db, 'linkedin', Date.now() + 7 * 24 * 3600_000, SIGN_IN_NEEDED);
 }
 
 // ── Search (port of mslinked/jobs.py) ───────────────────────────────
@@ -302,12 +429,12 @@ async function scrapeResultsPage(page) {
   return page.locator(CARD_SELECTOR).evaluateAll(extractCards);
 }
 
-async function searchOne(page, { keyword, location, geoId, distanceKm, windowS, jobTypes, maxPages }) {
+async function searchOne(page, { keyword, location, geoId, distanceKm, windowS, jobTypes, maxPages, pageWait = [5, 12] }) {
   const found = new Map();
   let total = null;
   let pages = 0;
   for (let p = 0; p < maxPages; p++) {
-    await page.goto(buildSearchUrl({ keyword, location, geoId, distanceKm, windowS, jobTypes, page: p }), { waitUntil: 'domcontentloaded' });
+    await go(page, buildSearchUrl({ keyword, location, geoId, distanceKm, windowS, jobTypes, page: p }), 'search');
     await pause(2, 4);
     await assertSession(page);
     if (p === 0) total = await totalResults(page);
@@ -316,7 +443,7 @@ async function searchOne(page, { keyword, location, geoId, distanceKm, windowS, 
     for (const c of fresh) found.set(c.job_id, c);
     if (fresh.length === 0 || cards.length < PAGE_SIZE || (total != null && found.size >= total)) { pages = p + 1; break; }
     pages = p + 1;
-    await pause(3, 6);
+    await pauseIn(pageWait);
   }
   return { cards: [...found.values()], pages };
 }
@@ -359,9 +486,10 @@ const extractJobPage = ([aboutSelector, companySelector]) => {
 async function readJobPage(page, url) {
   let status = 0;
   try {
-    const response = await page.goto(url, { waitUntil: 'domcontentloaded' });
+    const response = await go(page, url, 'job');
     status = response?.status() ?? 0;
   } catch (err) {
+    if (err.budget) throw err;
     return { verdict: { result: 'uncertain', code: 'navigation_failed', reason: err.message } };
   }
   await assertSession(page);
@@ -404,24 +532,40 @@ async function readJobPage(page, url) {
 /**
  * Live check of LinkedIn job URLs in one browser session (no model, one page
  * each). Returns [{ url, result, code, reason }] in input order; a URL that is
- * not a LinkedIn job comes back `uncertain`. Used by --check and by
- * `jobs-db.mjs promote`.
+ * not a LinkedIn job, or one left over when the page budget runs out, comes
+ * back `uncertain`. Used by --check and by `jobs-db.mjs promote`.
  */
 export async function checkLinkedinJobs(urls, { headless = true } = {}) {
   const out = [];
-  const { browser, context, page } = await openBrowser({ headless });
+  const ownGuard = !guard;
+  await openGuard();
+  let browser; let context; let page;
   try {
+    ({ browser, context, page } = await openBrowser({ headless }));
     await ensureLoggedIn(page, { headless });
-    for (const [i, raw] of urls.entries()) {
+    let opened = 0;
+    for (const raw of urls) {
       const jobId = linkedinJobId(raw);
       if (!jobId) { out.push({ url: raw, result: 'uncertain', code: 'not_linkedin', reason: 'not a LinkedIn job URL' }); continue; }
-      if (i > 0) await pause(2.5, 5);
-      const { verdict } = await readJobPage(page, jobUrl(jobId));
-      out.push({ url: raw, ...verdict });
+      if (opened++ > 0) await pauseIn(guard.budget.pauseJobPage);
+      try {
+        const { verdict } = await readJobPage(page, jobUrl(jobId));
+        out.push({ url: raw, ...verdict });
+      } catch (err) {
+        if (!err.budget && !(err instanceof SessionLostError)) throw err;
+        out.push({ url: raw, result: 'uncertain', code: err.budget ? 'page_budget' : 'session_lost', reason: err.message });
+        for (const rest of urls.slice(out.length)) out.push({ url: rest, result: 'uncertain', code: err.budget ? 'page_budget' : 'session_lost', reason: err.message });
+        break;
+      }
     }
+  } catch (err) {
+    if (!err.budget) throw err;
+    for (const rest of urls.slice(out.length)) out.push({ url: rest, result: 'uncertain', code: 'page_budget', reason: err.message });
   } finally {
-    await context.close();
-    await browser.close();
+    if (page) await saveSession(page).catch(() => {});
+    await context?.close();
+    await browser?.close();
+    if (ownGuard) closeGuard();
   }
   return out;
 }
@@ -440,7 +584,7 @@ async function runCheck(rawUrl, { headless, record }) {
   try {
     db = await openJobsDb({ path: jobsDbPath(DATA_ROOT), dataRoot: DATA_ROOT });
     const job = findJobByUrl(db, url);
-    if (job) setLive(db, job.id, result.result);
+    if (job && result.code !== 'page_budget') setLive(db, job.id, result.result);
   } catch { /* the database is optional for a one-off check */ } finally {
     db?.close();
   }
@@ -463,23 +607,35 @@ async function runCheck(rawUrl, { headless, record }) {
 const BACKFILL_MAX_EMPTY_IN_A_ROW = 5;
 
 async function runIndustryBackfill({ headless, limit }) {
-  const db = await openJobsDb({ path: jobsDbPath(DATA_ROOT), dataRoot: DATA_ROOT });
+  await openGuard();
+  const { db, budget } = guard;
   const companies = db.prepare(`
     SELECT company_norm, company, url FROM jobs j
     WHERE source = 'linkedin' AND (company_industry IS NULL OR company_size IS NULL)
       AND id = (SELECT MAX(id) FROM jobs k WHERE k.company_norm = j.company_norm AND k.source = 'linkedin'
                 AND (k.company_industry IS NULL OR k.company_size IS NULL))
     ORDER BY id`).all();
-  const todo = Number.isInteger(limit) && limit > 0 ? companies.slice(0, limit) : companies;
-  console.log(`Company industry / size: ${companies.length} compan${companies.length === 1 ? 'y' : 'ies'} without one; opening ${todo.length} page(s).`);
-  if (!todo.length) { db.close(); return; }
+  const cap = Number.isInteger(limit) && limit > 0 ? limit : budget.detailsPerChunk;
+  const todo = companies.slice(0, cap);
+  console.log(`Company industry / size: ${companies.length} compan${companies.length === 1 ? 'y' : 'ies'} without one; opening up to ${todo.length} page(s).`);
+  if (!todo.length) { closeGuard(); return; }
+  const gate = chunkCheck({ ignoreGap: true });
+  if (!gate.ok) { console.log(`  Not now: ${gate.reason}; next allowed ${formatWhen(gate.nextAt)}.`); closeGuard(); return; }
   const { browser, context, page } = await openBrowser({ headless });
   let found = 0;
   let emptyInARow = 0;
   try {
     await ensureLoggedIn(page, { headless });
     for (const [i, c] of todo.entries()) {
-      const { industry, size } = await readJobPage(page, c.url);
+      if (i > 0) await pauseIn(budget.pauseJobPage);
+      let read;
+      try {
+        read = await readJobPage(page, c.url);
+      } catch (err) {
+        if (err.budget || err instanceof SessionLostError) { console.log(`  Stopped: ${err.message}`); break; }
+        throw err;
+      }
+      const { industry, size } = read;
       const n = setCompanyFacts(db, c.company_norm, { industry, size });
       if (industry) found++;
       emptyInARow = industry || size ? 0 : emptyInARow + 1;
@@ -489,53 +645,91 @@ async function runIndustryBackfill({ headless, limit }) {
         console.log(`  Stopped: ${emptyInARow} pages in a row without the company box (LinkedIn may be throttling). Run again later.`);
         break;
       }
-      await pause(2.5, 5);
     }
   } finally {
+    await saveSession(page).catch(() => {});
     await context.close();
     await browser.close();
-    db.close();
+    closeGuard();
   }
   console.log(`Found ${found}/${todo.length}. Next: node jobs-screen.mjs --rescore`);
 }
 
-// ── --refetch-jd ─────────────────────────────────────────────────────
+// ── Details chunk: job pages for jobs stored without a JD ───────────
 
 /**
- * Jobs stored at stage `new` without a JD (the page did not render, or the
- * session ended mid-scan): open each page again and store the JD, the live
- * verdict and the company facts. A closed job is marked skipped.
+ * One chunk of job pages: jobs at stage `new` without a JD (stored by the
+ * daily search, or a page that did not render). Stores the JD, the live
+ * verdict, header facts and the company industry / size; a closed job is
+ * marked skipped. At most budget.detailsPerChunk pages (or --limit), and never
+ * more than the hour / day budget has left. Returns a result object.
  */
-async function runRefetchJd({ headless, limit }) {
-  const db = await openJobsDb({ path: jobsDbPath(DATA_ROOT), dataRoot: DATA_ROOT });
+async function runDetailsChunk({ headless, limit = null }) {
+  const { db, budget } = guard;
   const all = jobsWithoutJd(db, 'linkedin');
-  const todo = Number.isInteger(limit) && limit > 0 ? all.slice(0, limit) : all;
-  console.log(`Jobs without a JD: ${all.length}; opening ${todo.length} page(s).`);
-  if (!todo.length) { db.close(); return; }
+  const left = budgetLeft();
+  const cap = Math.min(Number.isInteger(limit) && limit > 0 ? limit : budget.detailsPerChunk, left.hourLeft, left.dayLeft);
+  const todo = all.slice(0, Math.max(0, cap - 1)); // one page goes to the session check (feed)
+  const res = { phase: 'details', waiting: all.length, opened: 0, jd: 0, closed: 0, noJd: 0, stopped: null };
+  console.log(`  Job pages: ${all.length} job(s) without a JD; this chunk opens ${todo.length} (budget left: ${left.hourLeft} this hour, ${left.dayLeft} today).`);
+  if (!todo.length) return res;
+  const runId = startRun(db, { source: 'linkedin', kind: 'details' });
+  const errors = [];
+  const expired = [];
   const { browser, context, page } = await openBrowser({ headless });
-  let got = 0;
   try {
     await ensureLoggedIn(page, { headless });
     for (const [i, job] of todo.entries()) {
-      if (i > 0) await pause(2.5, 5);
-      const { description, industry, size, verdict } = await readJobPage(page, job.url);
+      if (i > 0) await pauseIn(budget.pauseJobPage);
+      let read;
+      try {
+        read = await readJobPage(page, job.url);
+      } catch (err) {
+        if (err.budget || err instanceof SessionLostError) {
+          res.stopped = err.message;
+          errors.push({ keyword: '*', location: '*', error: err.message });
+          console.log(`  STOPPED: ${err.message}`);
+          break;
+        }
+        throw err;
+      }
+      res.opened++;
+      const { description, header, industry, size, verdict } = read;
       setLive(db, job.id, verdict.result);
       setCompanyFacts(db, job.company_norm, { industry, size });
+      setJobDetails(db, job.id, {
+        workplace: parseWorkplaceType(header),
+        applicants: (String(header || '').match(/[^·\n]*\b(?:applicants?|clicked apply)\b[^·\n]*/i)?.[0] || '').trim(),
+        postedAt: parsePostedAgo(header, Date.now()),
+      });
       let note;
-      if (verdict.result === 'expired') { skipJob(db, job.id, 'expired'); note = 'closed, skipped'; }
-      else if (setJd(db, job.id, description)) { got++; note = 'JD stored'; }
-      else note = `no JD (${verdict.result})`;
-      console.log(`  [${i + 1}/${todo.length}] #${job.id} ${job.company} — ${job.title}: ${note}`);
+      if (verdict.result === 'expired') { skipJob(db, job.id, 'expired'); res.closed++; expired.push(job); note = 'closed, skipped'; }
+      else if (setJd(db, job.id, description)) { res.jd++; note = 'JD stored'; }
+      else { res.noJd++; note = `no JD (${verdict.result})`; }
+      console.log(`    Job ${i + 1}/${todo.length}: #${job.id} ${job.company} — ${job.title}: ${note}`);
     }
+  } catch (err) {
+    if (!err.budget) throw err;
+    res.stopped = err.message;
+    errors.push({ keyword: '*', location: '*', error: err.message });
+    console.log(`  STOPPED: ${err.message}`);
   } finally {
+    await saveSession(page).catch(() => {});
     await context.close();
     await browser.close();
-    db.close();
+    finishRun(db, runId, { newJobs: res.jd, pagesOpened: res.opened, errors });
   }
-  console.log(`JD stored for ${got}/${todo.length}. Next: node jobs-screen.mjs`);
+  if (expired.length) await appendUnrecordedToScanHistory(expired, localToday(), 'skipped_expired');
+  // Several pages without a JD and none with one: logged out or a new layout, not "no JD".
+  if (res.opened >= 3 && res.jd === 0 && res.closed === 0) {
+    console.log(`  ERROR: no job description read from any of ${res.opened} pages (logged out, or a LinkedIn page layout this scanner does not know).`);
+    res.stopped = res.stopped || 'no JD read';
+  }
+  console.log(`  Job pages: ${res.opened} opened · ${res.jd} JD stored · ${res.closed} closed · ${res.noJd} without JD · ${Math.max(0, all.length - res.jd - res.closed)} still waiting.`);
+  return res;
 }
 
-// ── Scan ─────────────────────────────────────────────────────────────
+// ── Daily search: result pages only ──────────────────────────────────
 
 function scanLimits(portals) {
   const raw = portals?.linkedin_search || {};
@@ -550,9 +744,9 @@ function scanLimits(portals) {
 function printPlan({ keywords, locations, cfg, windowS, lastRunAt, maxKeywords, totalKeywords }) {
   console.log(`  Keywords (${keywords.length}${totalKeywords > keywords.length ? ` of ${totalKeywords} enabled, max_keywords ${maxKeywords}` : ''}, from data/jobs/jobs.db): ${keywords.map((k) => k.keyword).join(', ') || '(none)'}`);
   console.log(`  Locations: ${locations.map((l) => l.name + (l.geo_id ? ` [geoId ${l.geo_id}]` : ' [NO geoId — will be skipped]') + (l.distance_km != null ? ` (${l.distance_km} km)` : '')).join(', ') || '(none)'}`);
-  console.log(`  Searches: ${keywords.length * locations.length} (keyword × location), up to ${cfg.maxPages} page(s) each`);
-  console.log(`  Window: jobs posted in the last ${(windowS / 3600).toFixed(1)} h${lastRunAt ? ` (last run ${lastRunAt})` : ' (first run)'}`);
-  console.log(`  Job pages opened: at most ${cfg.maxDetails}; job types: ${cfg.jobTypes || 'any'}`);
+  console.log(`  Searches: ${keywords.length * locations.length} (keyword × location), up to ${cfg.maxPages} page(s) each, once a day`);
+  console.log(`  Window: jobs posted in the last ${(windowS / 3600).toFixed(1)} h${lastRunAt ? ` (last complete search ${lastRunAt})` : ' (first run)'}`);
+  console.log(`  Job types: ${cfg.jobTypes || 'any'}`);
 }
 
 /** Keywords and locations for this run from the DB, or null (with a message) when there is nothing to search. */
@@ -569,112 +763,197 @@ function searchPlan(db, maxKeywords) {
   return { keywords, locations, totalKeywords: all.length };
 }
 
-/** LinkedIn as a source adapter for lib/jobs-scan.mjs. */
-function linkedinAdapter(page, { windowS, cfg, now }) {
+/** A search that failed this many times today counts as done for the day (it no longer blocks the job pages). */
+const SEARCH_TRIES_PER_DAY = 2;
+
+/** Today's searches still to do: [{kw, loc}] for locations LinkedIn can search. */
+function searchesLeftToday(db, plan, now = Date.now()) {
+  const dayStart = localDayStart(now);
+  const done = searchesDoneSince(db, 'linkedin', dayStart);
+  const failed = searchFailuresSince(db, 'linkedin', dayStart);
+  const left = [];
+  for (const loc of plan.locations) {
+    if (!loc.geo_id) continue;
+    for (const kw of plan.keywords) {
+      const key = `${kw.id}:${loc.id}`;
+      if (!done.has(key) && (failed.get(key) || 0) < SEARCH_TRIES_PER_DAY) left.push({ kw, loc, key });
+    }
+  }
+  return left;
+}
+
+/** LinkedIn search as a source adapter for lib/jobs-scan.mjs (search only: no job pages). */
+function linkedinAdapter(page, { windowS, cfg, now, budget }) {
+  let searched = 0;
   return {
     locationError: (loc) => (loc.geo_id
       ? null
       : `no LinkedIn geoId (LinkedIn would silently search the account's own location) — set one: node jobs-db.mjs locations add "${loc.name}" --geo-id N --source linkedin`),
     async search(kw, loc) {
+      // Start a search only when the budget can carry all its pages; else it waits for the next chunk.
+      const left = budgetLeft();
+      if (left.hourLeft < cfg.maxPages || left.dayLeft < cfg.maxPages) {
+        throw new BudgetError(`page budget: ${Math.min(left.hourLeft, left.dayLeft)} page(s) left, a search needs up to ${cfg.maxPages}; it continues in the next chunk`, left.hourFreesAt || left.dayFreesAt);
+      }
+      if (searched++ > 0) await pauseIn(budget.pauseBetweenSearches);
       const { cards, pages } = await searchOne(page, {
         keyword: kw.keyword, location: loc.name, geoId: loc.geo_id, distanceKm: loc.distance_km,
-        windowS, jobTypes: cfg.jobTypes, maxPages: cfg.maxPages,
+        windowS, jobTypes: cfg.jobTypes, maxPages: cfg.maxPages, pageWait: budget.pauseSearchPage,
       });
-      await pause(3, 6);
       const offers = cards.map((c) => cardToOffer(c, now)).filter(Boolean).map((o) => ({ ...o, sourceJobId: o.jobId }));
       return { cards: offers, pages };
     },
-    async readJob(card) {
-      const { description, header, industry, size, verdict } = await readJobPage(page, card.url);
-      await pause(2.5, 5);
-      return {
-        live: verdict.result,
-        companyIndustry: industry || null,
-        companySize: size || null,
-        jdText: description || null,
-        workplace: parseWorkplaceType(header),
-        applicants: (String(header || '').match(/[^·\n]*\b(?:applicants?|clicked apply)\b[^·\n]*/i)?.[0] || '').trim(),
-        postedAt: parsePostedAgo(header, now),
-      };
+    async readJob() {
+      throw new Error('the daily search opens no job page');
     },
   };
 }
 
-async function runScan(cfg, portals, { headless, dryRun, days }) {
+async function runSearchPhase(cfg, portals, { headless, dryRun, days }) {
+  const { db, budget } = guard;
   const startedAt = new Date();
   const { maxKeywords, dedupDays } = scanLimits(portals);
-  const db = await openJobsDb({ path: jobsDbPath(DATA_ROOT), dataRoot: DATA_ROOT });
+  const plan = searchPlan(db, maxKeywords);
+  if (!plan) return { phase: 'search', fatal: 'nothing to search' };
+  const left = searchesLeftToday(db, plan, startedAt.getTime());
+  const res = { phase: 'search', left: left.length, complete: left.length === 0, inserted: 0, duplicates: 0, stopped: null };
+  if (!left.length) { console.log('  Search: today\'s search is already done.'); return res; }
+
+  const lastRunAt = getSource(db, 'linkedin')?.last_run_at || null;
+  const windowS = windowSeconds({ lastRunAt, now: startedAt.getTime(), firstRunDays: cfg.firstRunDays, days });
+  printPlan({ ...plan, cfg, windowS, lastRunAt, maxKeywords });
+  const leftKeys = new Set(left.map((x) => x.key));
+  console.log(`  Search: ${left.length} of today's search(es) left; result pages only, no job page is opened.`);
+
+  const gate = createAdmissionGate({ config: portals });
+  const ageFilter = buildPostingAgeFilter(portals.max_posting_age_days, startedAt.getTime());
+  const date = localToday();
+
+  const { browser, context, page } = await openBrowser({ headless });
+  let r;
   try {
-    const plan = searchPlan(db, maxKeywords);
-    const lastRunAt = getSource(db, 'linkedin')?.last_run_at || null;
-    const windowS = windowSeconds({ lastRunAt, now: startedAt.getTime(), firstRunDays: cfg.firstRunDays, days });
-    if (!plan) process.exit(1);
-    printPlan({ ...plan, cfg, windowS, lastRunAt, maxKeywords });
-
-    const gate = createAdmissionGate({ config: portals });
-    const ageFilter = buildPostingAgeFilter(portals.max_posting_age_days, startedAt.getTime());
-    const date = localToday();
-
-    const { browser, context, page } = await openBrowser({ headless });
-    let r;
     try {
       await ensureLoggedIn(page, { headless });
-      r = await runSourceScan({
-        db, source: 'linkedin', adapter: linkedinAdapter(page, { windowS, cfg, now: startedAt.getTime() }),
-        keywords: plan.keywords, locations: plan.locations, gate, ageFilter,
-        maxDetails: cfg.maxDetails, dedupDays, dryRun, windowHours: windowS / 3600,
-      });
-    } finally {
-      await context.close();
-      await browser.close();
+    } catch (err) {
+      if (!err.budget) throw err;
+      res.stopped = err.message;
+      console.log(`  STOPPED: ${err.message}`);
+      return res;
     }
-
-    const complete = r.errors.length === 0 && r.deferred.length === 0;
-    if (!dryRun) {
-      if (r.inserted.length) await appendToScanHistory(r.inserted, date, 'added');
-      await appendUnrecordedToScanHistory(r.skipped.title, date, 'skipped_title');
-      await appendUnrecordedToScanHistory(r.skipped.location, date, 'skipped_location');
-      await appendUnrecordedToScanHistory(r.skipped.age, date, 'skipped_age');
-      await appendUnrecordedToScanHistory(r.skipped.seen, date, 'skipped_dup');
-      await appendUnrecordedToScanHistory(r.duplicates.map((d) => d.card), date, 'skipped_dup');
-      await appendUnrecordedToScanHistory(r.expired, date, 'skipped_expired');
-      // Only a run that searched everything and opened every candidate moves the window forward.
-      if (complete) {
-        setSourceLastRun(db, 'linkedin', startedAt.toISOString());
-        writeLastRunFile(startedAt.toISOString());
-      }
-    }
-
-    printScanSummaryHeader('LinkedIn Scan', date);
-    console.log(`Searches:           ${r.searches}`);
-    console.log(`Result cards:       ${r.cards} (${r.distinct} distinct jobs)`);
-    console.log(`Already in DB:      ${r.known}`);
-    console.log(`Already seen:       ${r.skipped.seen.length}`);
-    console.log(`Filtered by title:  ${r.skipped.title.length}`);
-    console.log(`Filtered location:  ${r.skipped.location.length}`);
-    console.log(`Blacklisted:        ${r.skipped.blacklisted.length}`);
-    console.log(`Too old:            ${r.skipped.age.length}`);
-    console.log(`Duplicates:         ${r.duplicates.length} (same company + title in the past ${dedupDays} days)`);
-    console.log(`Job pages opened:   ${r.pagesOpened}`);
-    console.log(`Closed on LinkedIn: ${r.expired.length}`);
-    console.log(`New jobs:           ${r.inserted.length}${r.noJd ? ` (${r.noJd} without JD)` : ''}`);
-    if (r.deferred.length) console.log(`Not opened (cap):   ${r.deferred.length} — over max_details ${cfg.maxDetails}; the next run picks them up`);
-
-    if (r.errors.length) {
-      console.log(`\nErrors (${r.errors.length}):`);
-      for (const e of r.errors) console.log(`  ✗ "${e.keyword}" in ${e.location}: ${e.error}`);
-    }
-    if (!complete && !dryRun) console.log('\nThe date window was not moved forward (errors or jobs over the page cap).');
-    if (r.inserted.length) {
-      console.log('\nNew jobs:');
-      for (const o of r.inserted) console.log(`  + #${o.id ?? '-'} ${o.company} | ${o.title} | ${o.location || 'N/A'}${o.workplace && !(o.location || '').includes(o.workplace) ? ` (${o.workplace})` : ''}`);
-    }
-    console.log(dryRun ? '\n(dry run — nothing saved)' : '\nSaved to data/jobs/jobs.db (nothing written to data/pipeline.md).');
-    console.log('→ `node jobs-db.mjs shortlist` lists them; `node jobs-db.mjs show <id>` to read one;');
-    console.log('  `node jobs-db.mjs promote <id>` sends it to evaluation.');
+    r = await runSourceScan({
+      db, source: 'linkedin', adapter: linkedinAdapter(page, { windowS, cfg, now: startedAt.getTime(), budget }),
+      keywords: plan.keywords, locations: plan.locations.filter((l) => l.geo_id), gate, ageFilter,
+      dedupDays, dryRun, windowHours: windowS / 3600,
+      searchOnly: true, runKind: 'search', skipSearch: (kw, loc) => !leftKeys.has(`${kw.id}:${loc.id}`),
+    });
   } finally {
-    db.close();
+    await saveSession(page).catch(() => {});
+    await context.close();
+    await browser.close();
   }
+
+  res.inserted = r.inserted.length;
+  res.duplicates = r.duplicates.length;
+  const fatal = r.errors.find((e) => e.keyword === '*');
+  if (fatal) res.stopped = fatal.error;
+  if (!dryRun) {
+    if (r.inserted.length) await appendToScanHistory(r.inserted, date, 'added');
+    await appendUnrecordedToScanHistory(r.skipped.title, date, 'skipped_title');
+    await appendUnrecordedToScanHistory(r.skipped.location, date, 'skipped_location');
+    await appendUnrecordedToScanHistory(r.skipped.age, date, 'skipped_age');
+    await appendUnrecordedToScanHistory(r.skipped.seen, date, 'skipped_dup');
+    await appendUnrecordedToScanHistory(r.duplicates.map((d) => d.card), date, 'skipped_dup');
+    // The date window moves forward only when every one of today's searches is done.
+    const stillLeft = searchesLeftToday(db, plan);
+    res.left = stillLeft.length;
+    res.complete = stillLeft.length === 0;
+    if (res.complete) {
+      const from = firstSearchRunSince(db, 'linkedin', localDayStart(startedAt.getTime())) || startedAt.toISOString();
+      setSourceLastRun(db, 'linkedin', from);
+      writeLastRunFile(from);
+    }
+  }
+
+  printScanSummaryHeader('LinkedIn Search', date);
+  console.log(`Searches:           ${r.searches}${r.searchesSkipped ? ` (${r.searchesSkipped} already done today)` : ''}`);
+  console.log(`Result cards:       ${r.cards} (${r.distinct} distinct jobs)`);
+  console.log(`Already in DB:      ${r.known}`);
+  console.log(`Already seen:       ${r.skipped.seen.length}`);
+  console.log(`Filtered by title:  ${r.skipped.title.length}`);
+  console.log(`Filtered location:  ${r.skipped.location.length}`);
+  console.log(`Blacklisted:        ${r.skipped.blacklisted.length}`);
+  console.log(`Too old:            ${r.skipped.age.length}`);
+  console.log(`Duplicates:         ${r.duplicates.length} (same company + title in the past ${dedupDays} days)`);
+  console.log(`New jobs:           ${r.inserted.length} (stored without JD; job pages follow in later chunks)`);
+  if (r.errors.length) {
+    console.log(`\nErrors (${r.errors.length}):`);
+    for (const e of r.errors) console.log(`  ✗ "${e.keyword}" in ${e.location}: ${e.error}`);
+  }
+  if (!dryRun) console.log(res.complete ? '\nToday\'s search is complete.' : `\nToday's search: ${res.left} search(es) left for the next chunk.`);
+  if (r.inserted.length) {
+    console.log('\nNew jobs:');
+    for (const o of r.inserted) console.log(`  + #${o.id ?? '-'} ${o.company} | ${o.title} | ${o.location || 'N/A'}`);
+  }
+  console.log(dryRun ? '\n(dry run — nothing saved)' : '\nSaved to data/jobs/jobs.db (nothing written to data/pipeline.md).');
+  return res;
+}
+
+// ── One chunk ────────────────────────────────────────────────────────
+
+function printBudget(prefix = '  ') {
+  const { budget } = guard;
+  const left = budgetLeft();
+  const cd = activeCooldown(guard.db, 'linkedin');
+  console.log(`${prefix}Page budget: ${left.hourUsed}/${budget.perHour} in the past hour · ${left.dayUsed}/${budget.perDay} today · active ${budget.activeHours || 'any time'} · ${budget.detailsPerChunk} job pages per chunk, ${budget.chunkGapMinutes} min between chunks`);
+  if (cd) console.log(`${prefix}Cool-down until ${formatWhen(cd.until)}${cd.reason ? ` (${cd.reason})` : ''}`);
+}
+
+/**
+ * One chunk: the daily search while today's is not complete, else a chunk of
+ * job pages, else nothing. `force` = 'search' | 'details' picks the part and
+ * skips the gap between chunks (caps, active hours and cool-down still apply).
+ * Exit code: 0 done or nothing to do, 1 error, 3 not allowed now (budget / hours / cool-down).
+ */
+async function runChunk(cfg, portals, { headless, dryRun, days, force = null, limit = null }) {
+  const gateCheck = chunkCheck({ ignoreGap: Boolean(force) || dryRun });
+  printBudget();
+  if (!gateCheck.ok) {
+    console.log(`  Not now: ${gateCheck.reason}. Next allowed: ${formatWhen(gateCheck.nextAt)}.`);
+    return 3;
+  }
+  const { maxKeywords } = scanLimits(portals);
+  const plan = searchPlan(guard.db, maxKeywords);
+  if (!plan && force !== 'details') return 1;
+  const searchLeft = plan ? searchesLeftToday(guard.db, plan).length : 0;
+
+  let res;
+  if (force === 'search' || dryRun) {
+    res = await runSearchPhase(cfg, portals, { headless, dryRun, days });
+  } else if (force === 'details') {
+    res = await runDetailsChunk({ headless, limit });
+  } else {
+    // A run started by hand, now and then, continues where the last one stopped:
+    // first the jobs still waiting for their page (they can close), then today's
+    // searches with what the budget has left. Either part may be empty.
+    const waiting = jobsWithoutJd(guard.db, 'linkedin').length;
+    if (!waiting && !searchLeft) {
+      console.log('  Nothing to do: today\'s search is done and every job has its JD.');
+      return 0;
+    }
+    if (waiting) res = await runDetailsChunk({ headless, limit });
+    if (searchLeft && !res?.stopped && !res?.fatal) {
+      if (res) await pauseIn(guard.budget.pauseBetweenSearches);
+      res = await runSearchPhase(cfg, portals, { headless, dryRun, days });
+    }
+  }
+  printBudget();
+  if (res.fatal) return 1;
+  if (res.stopped) {
+    const cd = activeCooldown(guard.db, 'linkedin');
+    if (cd) console.log(`  Stopped; LinkedIn is on hold until ${formatWhen(cd.until)}.`);
+    return /page budget|page cap|cool-down/.test(res.stopped) ? 3 : 1;
+  }
+  return 0;
 }
 
 // ── Main ─────────────────────────────────────────────────────────────
@@ -685,6 +964,7 @@ async function main() {
   // over the user's work. --headed shows the browser; --login is always
   // headed because the user may have to solve a checkpoint there.
   const headless = !hasFlag(args, '--headed') && !hasFlag(args, '--login');
+  const limit = hasFlag(args, '--limit') ? safeIntFlag(flagValue(args, '--limit'), null) : null;
 
   if (hasFlag(args, '--check')) {
     const url = flagValue(args, '--check');
@@ -695,23 +975,20 @@ async function main() {
     return runCheck(url, { headless, record: !hasFlag(args, '--no-record') });
   }
 
-  if (hasFlag(args, '--refetch-jd')) {
-    const limit = hasFlag(args, '--limit') ? safeIntFlag(flagValue(args, '--limit'), null) : null;
-    return runRefetchJd({ headless, limit });
-  }
-
-  if (hasFlag(args, '--backfill-industry')) {
-    const limit = hasFlag(args, '--limit') ? safeIntFlag(flagValue(args, '--limit'), null) : null;
-    return runIndustryBackfill({ headless, limit });
-  }
+  if (hasFlag(args, '--backfill-industry')) return runIndustryBackfill({ headless, limit });
 
   if (hasFlag(args, '--login')) {
+    // Signing in is allowed during a cool-down (it is the way out of a sign-in hold), with a warning.
+    await openGuard({ ignoreCooldown: true });
+    const cd = activeCooldown(guard.db, 'linkedin');
+    if (cd && cd.reason !== SIGN_IN_NEEDED) console.log(`  Warning: LinkedIn is on cool-down until ${formatWhen(cd.until)} (${cd.reason}). Signing in now; scans stay paused until then.`);
     const { browser, context, page } = await openBrowser({ headless });
     try {
       await ensureLoggedIn(page, { headless });
     } finally {
       await context.close();
       await browser.close();
+      closeGuard();
     }
     return;
   }
@@ -720,7 +997,6 @@ async function main() {
   const profile = readYamlIfExists(getProfilePath());
   const cfg = resolveLinkedinConfig(portals, profile);
   if (hasFlag(args, '--max-pages')) cfg.maxPages = safeIntFlag(flagValue(args, '--max-pages'), cfg.maxPages);
-  if (hasFlag(args, '--max-details')) cfg.maxDetails = safeIntFlag(flagValue(args, '--max-details'), cfg.maxDetails);
   const days = hasFlag(args, '--days') ? safeIntFlag(flagValue(args, '--days'), null) : null;
 
   if (!cfg.enabled) {
@@ -728,21 +1004,25 @@ async function main() {
     return;
   }
 
-  if (hasFlag(args, '--plan')) {
-    const { maxKeywords } = scanLimits(portals);
-    const db = await openJobsDb({ path: jobsDbPath(DATA_ROOT), dataRoot: DATA_ROOT });
-    try {
-      const plan = searchPlan(db, maxKeywords);
+  await openGuard();
+  try {
+    if (hasFlag(args, '--plan')) {
+      const { maxKeywords } = scanLimits(portals);
+      const plan = searchPlan(guard.db, maxKeywords);
       if (!plan) process.exit(1);
-      const lastRunAt = getSource(db, 'linkedin')?.last_run_at || null;
+      const lastRunAt = getSource(guard.db, 'linkedin')?.last_run_at || null;
       printPlan({ ...plan, cfg, windowS: windowSeconds({ lastRunAt, firstRunDays: cfg.firstRunDays, days }), lastRunAt, maxKeywords });
-    } finally {
-      db.close();
+      console.log(`  Today: ${searchesLeftToday(guard.db, plan).length} search(es) left · ${jobsWithoutJd(guard.db, 'linkedin').length} job(s) waiting for their page`);
+      printBudget();
+      const g = chunkCheck();
+      console.log(g.ok ? '  Next chunk: allowed now' : `  Next chunk: ${formatWhen(g.nextAt)} (${g.reason})`);
+      return;
     }
-    return;
+    const force = hasFlag(args, '--search') ? 'search' : (hasFlag(args, '--details') || hasFlag(args, '--refetch-jd')) ? 'details' : null;
+    process.exitCode = await runChunk(cfg, portals, { headless, dryRun: hasFlag(args, '--dry-run'), days, force, limit });
+  } finally {
+    closeGuard();
   }
-
-  await runScan(cfg, portals, { headless, dryRun: hasFlag(args, '--dry-run'), days });
 }
 
 if (isMainModule(import.meta.url)) {
