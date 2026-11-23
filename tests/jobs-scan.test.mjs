@@ -211,3 +211,19 @@ test('skipSearch skips searches already done; a search stopped by a fatal error 
   assert.deepEqual(again, ['LLM Engineer']);
   assert.equal(r2.searchesSkipped, 1);
 });
+
+test('search only: a stop after some searches still stores the jobs those searches found', async () => {
+  const db = await setup();
+  const stopAt = Object.assign(new Error('page budget: 0 page(s) left'), { fatal: true, budget: true });
+  const r = await run(db, {
+    search: async (kw) => {
+      if (kw.keyword === 'LLM Engineer') throw stopAt;
+      return [card(301, 'Acme GmbH', 'AI Engineer'), card(302, 'Beta AG', 'ML Engineer')];
+    },
+    readJob: async () => { throw new Error('search only must not open a job page'); },
+  }, { searchOnly: true, runKind: 'search' });
+  assert.equal(r.inserted.length, 2);
+  assert.equal(r.deferred.length, 0);
+  assert.equal(r.errors.length, 1);
+  assert.equal(db.prepare(`SELECT COUNT(*) AS n FROM jobs WHERE stage = 'new'`).get().n, 2);
+});
