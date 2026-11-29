@@ -11,6 +11,8 @@
  *   L2  jobs-screen: Haiku reads every new job (5 per call, your own Claude login)
  *   →   data/jobs/shortlist.md (current state: every open position), plus a dated
  *       snapshot of this run's new positions in data/jobs/shortlists/{date}_{time}.md,
+ *       and today's report data/by-date/{date}/shortlist.md (by-date.mjs: every job found
+ *       today with its fast score and evaluation result),
  *       and a short summary
  *
  * Never evaluates and never writes data/pipeline.md: full evaluation is only
@@ -28,7 +30,7 @@
  *   node jobs-funnel.mjs --json
  */
 
-import { spawn } from 'child_process';
+import { execFileSync, spawn } from 'child_process';
 import { createWriteStream, mkdirSync, readFileSync, writeFileSync } from 'fs';
 import { createInterface } from 'readline';
 import { join, dirname } from 'path';
@@ -109,7 +111,7 @@ export function funnelSources(db, only = null) {
  *   call         → the Haiku call for runScreen
  * Returns the summary object.
  */
-export async function runFunnel(db, root, { source = null, skipScan = false, skipScreen = false, headed = false, scan, call, cv, now = () => Date.now(), progress = () => {} } = {}) {
+export async function runFunnel(db, root, { source = null, skipScan = false, skipScreen = false, headed = false, scan, call, cv, now = () => Date.now(), progress = () => {}, rebuildDaily = !scan } = {}) {
   const startedAt = new Date(now()).toISOString();
   const t0 = Date.now();
   const elapsed = () => { const s = Math.round((Date.now() - t0) / 1000); return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m${String(s % 60).padStart(2, '0')}s`; };
@@ -182,6 +184,16 @@ export async function runFunnel(db, root, { source = null, skipScan = false, ski
     writeFileSync(path, renderShortlist(rows, { title: `New positions — run of ${startedAt.slice(0, 16).replace('T', ' ')} UTC`, generatedAt: startedAt }));
     summary.snapshot = { path, rows: rows.length };
   }
+  // The day's report (data/by-date/{today}/shortlist.md): every job found today with
+  // its fast score and evaluation result. A failure here never fails the funnel.
+  if (rebuildDaily) {
+    try {
+      execFileSync(process.execPath, [join(root, 'by-date.mjs')], { cwd: root, stdio: 'ignore', env: process.env });
+      summary.daily = join(root, 'data', 'by-date', new Date(now()).toLocaleDateString('sv-SE'), 'shortlist.md');
+    } catch (err) {
+      summary.problems.push(`daily report not rebuilt: ${err.message.split('\n')[0]}`);
+    }
+  }
   progress(`Done (${elapsed()})`);
   return summary;
 }
@@ -217,6 +229,7 @@ export function renderSummary(s, root = '') {
   }
   if (s.shortlist) lines.push('', `Shortlist: ${s.shortlist.total} position(s), ${s.shortlist.eligible} eligible → ${s.shortlist.path.replace(root ? `${root}/` : '', '')}`);
   if (s.snapshot) lines.push(`This run's new positions: ${s.snapshot.path.replace(root ? `${root}/` : '', '')}`);
+  if (s.daily) lines.push(`Today's report (all jobs found today, fast score, evaluation): ${s.daily.replace(root ? `${root}/` : '', '')}`);
   return lines.join('\n');
 }
 
