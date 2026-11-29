@@ -4,6 +4,8 @@
 
 The funnel finds new LinkedIn jobs, has Haiku read them, ranks them, and evaluates fully only the jobs you pick.
 
+Setup (LinkedIn login, keywords, page budget and gaps, current values): [LINKEDIN_CONFIG.md](LINKEDIN_CONFIG.md).
+
 ```
 L0  Scan       scan-linkedin.mjs   LinkedIn → data/jobs/jobs.db      no model, page budget
 L2  Screen     jobs-screen.mjs     Haiku reads each new job          ~2,600 tokens per job
