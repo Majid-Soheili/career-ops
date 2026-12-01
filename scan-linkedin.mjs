@@ -454,11 +454,64 @@ const ABOUT_JOB = '[componentkey^="JobDetails_AboutTheJob_"]';
 // "About the company" below the JD: name, followers, industry, size.
 const ABOUT_COMPANY = '[componentkey^="JobDetails_AboutTheCompany_"]';
 
+// Finds the "About the job" box: by its componentkey, or, when LinkedIn
+// renames that, by the "About the job" heading, walking up to the smallest
+// container that holds real text but not the "About the company" box.
+// Runs in the page; passed in as source text (see inPage below).
+const findAboutJob = (sel) => {
+  const byKey = document.querySelector(sel);
+  if (byKey) return byKey;
+  const head = [...document.querySelectorAll('h1, h2, h3, h4, strong, span, div')]
+    .find((e) => /^\s*About the job\s*$/i.test(e.textContent || ''));
+  if (!head) return null;
+  let box = head;
+  while (box.parentElement && box.parentElement !== document.body) {
+    const parent = box.parentElement;
+    if (/About the company/i.test(parent.innerText || '')) break;
+    box = parent;
+    if ((box.innerText || '').replace(/About the job/i, '').trim().length > 300) break;
+  }
+  return box;
+};
+
+// Clicks the "… more" / "Show more" / "See more" expander of the JD, when the
+// description is shown collapsed. Only controls inside the JD box or right
+// around it, never ones after "About the company". Returns how many it clicked.
+const expandAboutJob = ([sel, companySel]) => {
+  const about = findAboutJob(sel);
+  if (!about) return 0;
+  const company = document.querySelector(companySel);
+  const scope = about.parentElement?.parentElement || about;
+  let clicked = 0;
+  for (const el of scope.querySelectorAll('button, a, [role="button"]')) {
+    if (company && (company.contains(el) || (el.compareDocumentPosition(company) & Node.DOCUMENT_POSITION_PRECEDING))) continue;
+    const text = (el.innerText || '').replace(/\s+/g, ' ').trim();
+    const aria = el.getAttribute('aria-label') || '';
+    if (/^(?:…|\.\.\.)?\s*(?:show|see)?\s*more$/i.test(text) || /(?:show|see) more|more description/i.test(aria)) {
+      el.click();
+      clicked++;
+    }
+  }
+  return clicked;
+};
+
+// Text length of the JD box without its heading (0 when not found).
+const aboutJobLength = (sel) => {
+  const about = findAboutJob(sel);
+  return about ? (about.textContent || '').replace(/About the job/i, '').trim().length : 0;
+};
+
+// page.evaluate / waitForFunction take one function; this sends `fn` as source
+// with findAboutJob and aboutJobLength in scope, so the in-page helpers share
+// one finder. A string expression also runs under LinkedIn's CSP (no eval in
+// the page: Playwright sends it through the DevTools protocol).
+const inPage = (fn, arg) => `(() => { const findAboutJob = ${findAboutJob}; const aboutJobLength = ${aboutJobLength}; return (${fn})(${JSON.stringify(arg)}); })()`;
+
 // Reads only this job: the header above "About the job" and the JD itself.
 // Apply controls are taken from before the JD in document order, so the
 // "similar jobs" cards further down cannot make a closed job look open.
 const extractJobPage = ([aboutSelector, companySelector]) => {
-  const about = document.querySelector(aboutSelector);
+  const about = findAboutJob(aboutSelector);
   const company = document.querySelector(companySelector);
   const main = document.querySelector('main') || document.body;
   const mainText = main.innerText || '';
@@ -483,6 +536,23 @@ const extractJobPage = ([aboutSelector, companySelector]) => {
  * Open one job page and read it. Returns the JD, header facts and a liveness
  * verdict from classifyLiveness on this job's own header + JD.
  */
+// A job page whose JD did not render: keep its HTML (first 3 per run) in
+// data/jobs/logs/, so a new LinkedIn layout can be fixed from the file
+// instead of opening more pages. No extra page load.
+let missedPagesSaved = 0;
+async function saveMissedPage(page, url) {
+  if (missedPagesSaved >= 3) return;
+  try {
+    const dir = join(DATA_ROOT, 'data', 'jobs', 'logs');
+    mkdirSync(dir, { recursive: true });
+    const id = linkedinJobId(url) || 'page';
+    const file = join(dir, `jd-miss-${id}-${new Date().toISOString().replace(/[:.]/g, '-')}.html`);
+    writeFileSync(file, await page.content());
+    missedPagesSaved++;
+    console.log(`    (no JD on the page: HTML saved to ${file})`);
+  } catch { /* diagnostics only */ }
+}
+
 async function readJobPage(page, url) {
   let status = 0;
   try {
@@ -495,15 +565,19 @@ async function readJobPage(page, url) {
   await assertSession(page);
   let loaded = true;
   try {
-    await page.locator(ABOUT_JOB).first().waitFor({ timeout: 15_000 });
-    // The box renders empty and fills in about a second later; wait for real text.
-    await page.waitForFunction(
-      (sel) => (document.querySelector(sel)?.textContent || '').replace(/About the job/i, '').trim().length > 100,
-      ABOUT_JOB, { timeout: 15_000 },
-    );
+    // The box (or, after a rename, its heading) appears first and fills in later.
+    await page.waitForFunction(inPage((sel) => !!findAboutJob(sel), ABOUT_JOB), null, { timeout: 15_000 });
+    await page.waitForTimeout(800 + Math.random() * 500);
+    // A collapsed JD shows a few lines and a "… more" link: open it first.
+    if (await page.evaluate(inPage(expandAboutJob, [ABOUT_JOB, ABOUT_COMPANY]))) {
+      await page.waitForTimeout(600 + Math.random() * 400);
+    }
+    // Wait for real text.
+    await page.waitForFunction(inPage((sel) => aboutJobLength(sel) > 100, ABOUT_JOB), null, { timeout: 15_000 });
   } catch {
     loaded = false;
   }
+  if (!loaded) await saveMissedPage(page, url);
   if (loaded) {
     // The company box sits below the JD and renders late; one short wait, no retry.
     try {
@@ -511,7 +585,7 @@ async function readJobPage(page, url) {
       await page.waitForFunction((sel) => /employees/i.test(document.querySelector(sel)?.innerText || ''), ABOUT_COMPANY, { timeout: 6_000 });
     } catch { /* no industry: the job is still stored */ }
   }
-  const raw = await page.evaluate(extractJobPage, [ABOUT_JOB, ABOUT_COMPANY]);
+  const raw = await page.evaluate(inPage(extractJobPage, [ABOUT_JOB, ABOUT_COMPANY]));
   const description = cleanDescription(raw.description);
   const verdict = classifyLiveness({
     status,
