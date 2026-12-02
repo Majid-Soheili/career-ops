@@ -464,10 +464,15 @@ const findAboutJob = (sel) => {
   const head = [...document.querySelectorAll('h1, h2, h3, h4, strong, span, div')]
     .find((e) => /^\s*About the job\s*$/i.test(e.textContent || ''));
   if (!head) return null;
+  // Stop below the real "About the company" box (or its own heading), never on
+  // the phrase inside JD prose: a JD can open with "About The Company …".
+  const companyBox = document.querySelector('[componentkey^="JobDetails_AboutTheCompany_"]');
+  const companyHeads = [...document.querySelectorAll('h1, h2, h3, h4')]
+    .filter((e) => /^\s*About the company\s*$/i.test(e.textContent || ''));
   let box = head;
   while (box.parentElement && box.parentElement !== document.body) {
     const parent = box.parentElement;
-    if (/About the company/i.test(parent.innerText || '')) break;
+    if ((companyBox && parent.contains(companyBox)) || companyHeads.some((h) => parent.contains(h))) break;
     box = parent;
     if ((box.innerText || '').replace(/About the job/i, '').trim().length > 300) break;
   }
