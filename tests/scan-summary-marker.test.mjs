@@ -98,6 +98,7 @@ const SCANNER_TITLES = {
   'scan-dayforce.mjs': 'Dayforce Scan',
   'scan-hn.mjs': 'HN Scan',
   'scan-interamt.mjs': 'Interamt Scan',
+  'scan-linkedin.mjs': 'LinkedIn Search', // fork-only (feature/linkedin-scan)
   'scan-seek.mjs': 'SEEK NZ Scan',
   'scan-topdev.mjs': 'TopDev Scan',
 };

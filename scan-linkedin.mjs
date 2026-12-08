@@ -43,7 +43,7 @@
  *   node scan-linkedin.mjs --backfill-industry [--limit N]   # company industry + size: one page per company
  */
 
-import { chromium } from 'playwright';
+import { chromium } from './lib/hardened-chromium.mjs';
 import {
   resolveBudget, chunkAllowed, pagesLeft, localDayStart, formatWhen, randomMs,
 } from './lib/linkedin-budget.mjs';

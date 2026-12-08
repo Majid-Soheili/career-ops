@@ -17,3 +17,7 @@ lib/screen-call.mjs
 jobs-funnel.mjs
 modes/linkedin-eval.md
 JOB_FUNNEL.md
+# Page budget, browse-by-date view and LinkedIn settings doc, same branch.
+lib/linkedin-budget.mjs
+by-date.mjs
+LINKEDIN_CONFIG.md
