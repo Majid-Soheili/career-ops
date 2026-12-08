@@ -4,7 +4,7 @@ import { memo, startTransition, useCallback, useDeferredValue, useEffect, useLay
 import Link from "next/link";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { Search, ChevronsUpDown, X, Compass, ArrowRight, ExternalLink, Download, FileText } from "lucide-react";
-import type { Application, InboxJob } from "@/lib/career-ops";
+import type { Application, AwaitingAge, InboxJob } from "@/lib/career-ops";
 import { Badge } from "@/components/ui/badge";
 import { CompanyLogo } from "@/components/company-logo";
 import { CANONICAL_STATES, scoreNum, scoreTone } from "@/lib/format";
@@ -17,7 +17,7 @@ import { PipelineTableRowsSkeleton } from "@/components/page-loading-skeletons";
 import { startRouteProgress } from "@/components/route-progress";
 import { sortRows } from "@/lib/core/pipeline-sort.mjs";
 import { PageFrame } from "@/components/page-frame";
-import { PIPELINE_TABS, pipelineQuery, pipelineTab, rowOnPipelineTab, trackerDetailHref } from "@/lib/pipeline-navigation.mjs";
+import { PIPELINE_TABS, pipelineQuery, pipelineTab, pipelineTabCounts, rowOnPipelineTab, tabStripScrollLeft, trackerDetailHref } from "@/lib/pipeline-navigation.mjs";
 import { isSearchOnlyWrite, queryWithLiveSearch } from "@/lib/list-search-sync.mjs";
 import { useListSearch } from "@/lib/use-list-search";
 import { COMPARE_MAX } from "@/lib/pipeline-compare.mjs";
@@ -26,7 +26,7 @@ import { trackerCsv, trackerCsvFilename } from "@/lib/tracker-csv.mjs";
 import { clampTrackerWindow, initialTrackerWindow, TRACKER_OVERSCAN, TRACKER_ROW_PX, trackerWindow } from "@/lib/tracker-window.mjs";
 import { clearHeldSaves, excludeInFlightStatusRows, offscreenStatusFailures, reduceHeldSave } from "@/lib/status-save-hold.mjs";
 import { moveCursor, typingFromTarget } from "@/lib/inbox-keys.mjs";
-import { rangeKeys, selectionAfterFailedSave, trackerCommand } from "@/lib/tracker-keys.mjs";
+import { rangeKeys, selectionAfterFailedSave, trackerCommand, trackerCursorIndex } from "@/lib/tracker-keys.mjs";
 import { appliedPromptStale, appliedSelectionToken, appliedWriteAllowed } from "@/lib/applied-confirm.mjs";
 import { SCORE_FLOORS, keepsPendingNames, keepsStoredNames, normalizeView, omissionAfterAttempt, parseViews, removeView, savedViewPayload, upsertView, viewUpdates, viewsForMutation } from "@/lib/pipeline-views.mjs";
 import { trackerEmptyPresentation, trackerEmptyState, type TrackerEmptyState } from "@/lib/tracker-empty-state.mjs";
@@ -37,7 +37,10 @@ import { pipelineFindRolesHref } from "@/lib/scan-on-load.mjs";
 type Tab = (typeof PIPELINE_TABS)[number];
 type SavedView = NonNullable<ReturnType<typeof normalizeView>>;
 
-const SORT_KEYS = ["tracker", "company", "role", "score", "status", "date"] as const;
+const SORT_KEYS = ["tracker", "company", "role", "score", "status", "date", "applied"] as const;
+// Two date columns need names that say which date. The keys stay as they are,
+// since saved views and URLs carry them.
+const COLUMN_LABELS: Partial<Record<(typeof SORT_KEYS)[number], string>> = { date: "evaluated", applied: "applied" };
 const VIEWS_KEY = "career-ops:pipeline-views";
 const REMOVAL_WARNING = "This removal is not saved yet. Reloading brings the view back.";
 type SortKey = (typeof SORT_KEYS)[number];
@@ -49,6 +52,7 @@ export function PipelineView({
   inboxFitError = null,
   trackerShape = "rows",
   cvRows = [],
+  inboxAges = {},
 }: {
   applications: Application[];
   inbox: InboxJob[] | null;
@@ -57,6 +61,8 @@ export function PipelineView({
   trackerShape?: "missing" | "empty" | "malformed" | "rows";
   /** Tracker row numbers that have a tailored CV PDF on disk. */
   cvRows?: string[];
+  /** Found, posted, and open facts per pending inbox URL. */
+  inboxAges?: Record<string, AwaitingAge>;
 }) {
   const hasCv = useMemo(() => new Set(cvRows), [cvRows]);
   const params = useSearchParams();
@@ -79,7 +85,7 @@ export function PipelineView({
   const [appliedAsk, setAppliedAsk] = useState<Application[] | null>(null);
   const appliedAskYesRef = useRef<HTMLButtonElement>(null);
   const appliedAskScope = useRef<{ selection: string; cursor: number; cursorKey: string } | null>(null);
-  const [cursor, setCursor] = useState(-1);
+  const [cursorAnchor, setCursorAnchor] = useState({ key: "", index: -1 });
   const [views, setViews] = useState<SavedView[]>([]);
   const [naming, setNaming] = useState(false);
   const [draftName, setDraftName] = useState("");
@@ -153,6 +159,23 @@ export function PipelineView({
   useEffect(() => {
     if (!isPending) setPendingTab(null);
   }, [isPending]);
+
+  useLayoutEffect(() => {
+    const strip = activeTab.current?.parentElement;
+    if (!strip) return;
+    // The tab value does not change when the window narrows, so the strip
+    // measures itself again when its width changes.
+    const place = () => {
+      const button = activeTab.current;
+      if (!button || button.parentElement !== strip) return;
+      const left = tabStripScrollLeft(strip.getBoundingClientRect(), button.getBoundingClientRect(), strip.scrollLeft);
+      if (left !== strip.scrollLeft) strip.scrollLeft = left;
+    };
+    place();
+    const observer = new ResizeObserver(place);
+    observer.observe(strip);
+    return () => observer.disconnect();
+  }, [tab]);
 
   useEffect(() => {
     try {
@@ -303,15 +326,58 @@ export function PipelineView({
   }, []);
 
   const query = deferredQ.trim();
+  // Per-row keys the filter and the sort need, built once per row-list change.
+  // Derived inside the filter and the sort comparator instead, every keystroke
+  // rebuilt and lowercased a search string for every row TWICE (`filtered` and
+  // `matchesInAll`) and re-parsed a score cell on each comparison the sort made.
+  // On a tracker of a few thousand rows that measured 21.2 ms per keystroke
+  // against 8.2 ms once per row-list change.
+  //
+  // Keyed by row identity, so a row React has just replaced optimistically
+  // simply misses and falls back to deriving its own — never a stale key.
+  const rowKeys = useMemo(() => {
+    const haystack = new Map<Application, string>();
+    const label = new Map<Application, string>();
+    for (const r of visibleApplications) {
+      haystack.set(r, companySearchText(r).toLowerCase());
+      label.set(r, companyPresentation(r).label);
+    }
+    return { haystack, label };
+  }, [visibleApplications]);
+  const searchTextOf = useCallback(
+    (r: Application) => rowKeys.haystack.get(r) ?? companySearchText(r).toLowerCase(),
+    [rowKeys],
+  );
+  const companyLabelOf = useCallback(
+    (r: Application) => rowKeys.label.get(r) ?? companyPresentation(r).label,
+    [rowKeys],
+  );
+  // Score cells repeat heavily across a tracker ("4.2/5" and friends), so one
+  // cache by cell text serves both the min-score filter and the sort.
+  const scoreOf = useMemo(() => {
+    const cache = new Map<string, number>();
+    return (s: string) => {
+      const cell = s ?? "";
+      let value = cache.get(cell);
+      if (value === undefined) {
+        value = scoreNum(cell);
+        cache.set(cell, value);
+      }
+      return value;
+    };
+  }, []);
+  // Tab counts depend on the row list alone, never on the query or the sort.
+  const tabCounts = useMemo(() => pipelineTabCounts(visibleApplications), [visibleApplications]);
+  const needle = query.toLowerCase();
   const matchesFilters = useCallback(
     (r: Application) => {
       if (minFilter != null) {
-        const n = scoreNum(r.score);
+        const n = scoreOf(r.score);
         if (Number.isNaN(n) || n < minFilter) return false;
       }
-      return !query || companySearchText(r).toLowerCase().includes(query.toLowerCase());
+      return !needle || searchTextOf(r).includes(needle);
     },
-    [minFilter, query],
+    [minFilter, needle, scoreOf, searchTextOf],
   );
 
   const tabRows = useMemo(() => {
@@ -327,11 +393,15 @@ export function PipelineView({
       sortRows(
         tabRows.filter(matchesFilters),
         { key: sortKey, dir: sortDir },
-        scoreNum,
-        (row) => companyPresentation(row).label,
+        scoreOf,
+        companyLabelOf,
       ) as Application[],
-    [tabRows, matchesFilters, sortKey, sortDir],
+    [tabRows, matchesFilters, sortKey, sortDir, scoreOf, companyLabelOf],
   );
+
+  const filteredKeys = useMemo(() => filtered.map(applicationKey), [filtered]);
+  const cursor = trackerCursorIndex(filteredKeys, cursorAnchor);
+  const cursorKey = filteredKeys[cursor] ?? "";
 
   const filtering = query !== "" || minFilter != null;
   const tabLabel = tab === "ALL" ? null : tab.charAt(0) + tab.slice(1).toLowerCase();
@@ -376,8 +446,9 @@ export function PipelineView({
       ? windowState.span
       : clampTrackerWindow(windowState.span, filtered.length);
   const bodyRef = useRef<HTMLTableSectionElement>(null);
-  // TRACKER_ROW_PX is the first-paint guess. The status cell wraps to two
-  // lines at some widths, so the spacers use the height a mounted row has.
+  // TRACKER_ROW_PX is the first-paint guess. Spacers copy one mounted row
+  // so the window stays aligned with the scroll position. A confirmation,
+  // an error, or a save in flight is taller and does not set that height.
   const [rowPx, setRowPx] = useState(TRACKER_ROW_PX);
   const mountedRows = filtered.slice(span.start, span.end);
   const offscreenFailures = offscreenStatusFailures(heldSaves, mountedRows.map((row) => applicationKey(row)));
@@ -400,7 +471,7 @@ export function PipelineView({
       // shared height.
       let rowHeight = rowPx;
       for (const row of el.querySelectorAll("tr[data-application-key]")) {
-        if (row.querySelector("[role='alert'], [aria-busy='true']")) continue;
+        if (row.querySelector("[role='alert'], [aria-busy='true'], [data-status-confirm]")) continue;
         rowHeight = row.getBoundingClientRect().height || rowPx;
         break;
       }
@@ -436,7 +507,6 @@ export function PipelineView({
     };
   }, [filterKey, filtered.length, rowPx, heldSaves, bulkError, hasSelection]);
 
-  const filteredKeys = filtered.map(applicationKey);
   const selectedRows = filtered.filter((r) => selected.has(applicationKey(r)));
   const allSelected = filteredKeys.length > 0 && filteredKeys.every((k) => selected.has(k));
 
@@ -528,14 +598,13 @@ export function PipelineView({
     void commitStatus(rows, status);
   }
 
-  const keyState = useRef({ visibleTab, filtered, cursor, selectedRows, isPending });
+  const keyState = useRef({ visibleTab, filtered, filteredKeys, cursor, selectedRows, isPending });
   const requestRef = useRef(requestStatus);
   useLayoutEffect(() => {
-    keyState.current = { visibleTab, filtered, cursor, selectedRows, isPending };
+    keyState.current = { visibleTab, filtered, filteredKeys, cursor, selectedRows, isPending };
     requestRef.current = requestStatus;
   });
   const selectionToken = appliedSelectionToken(selectedRows.map((row) => applicationKey(row)));
-  const cursorKey = cursor >= 0 && filtered[cursor] ? applicationKey(filtered[cursor]) : "";
   useEffect(() => {
     if (!appliedAsk || !appliedAskScope.current) return;
     if (!appliedPromptStale({
@@ -579,7 +648,10 @@ export function PipelineView({
       if (command.name === "next" || command.name === "prev") {
         event.preventDefault();
         const delta = command.name === "next" ? 1 : -1;
-        setCursor((index) => moveCursor(index, state.filtered.length, delta));
+        setCursorAnchor((anchor) => {
+          const index = moveCursor(trackerCursorIndex(state.filteredKeys, anchor), state.filteredKeys.length, delta);
+          return { index, key: state.filteredKeys[index] ?? "" };
+        });
         return;
       }
       const rows = state.selectedRows.length > 0
@@ -594,13 +666,13 @@ export function PipelineView({
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, []);
-  // Keyed on the count, not the array. filtered is rebuilt whenever sort or the
-  // optimistic rows change identity, and a state update after each rebuild kept
-  // the deferred search render from finishing.
-  const rowCount = filtered.length;
-  useEffect(() => {
-    setCursor((index) => (rowCount === 0 ? -1 : index < 0 ? index : Math.min(index, rowCount - 1)));
-  }, [rowCount]);
+  // Remember the resolved position for the next fallback. If a row leaves
+  // the tab, anchor to the replacement so it stays selected on later sorts.
+  useLayoutEffect(() => {
+    if (cursor !== cursorAnchor.index || cursorKey !== cursorAnchor.key) {
+      setCursorAnchor({ index: cursor, key: cursorKey });
+    }
+  }, [cursor, cursorKey, cursorAnchor]);
   // Set when j/k moved to a row the window had not mounted. Once that row
   // mounts it is scrolled into view by its real height, which can differ from
   // the spacer's per-row guess.
@@ -622,7 +694,7 @@ export function PipelineView({
     if (top < window.scrollY) window.scrollTo({ top });
     else window.scrollTo({ top: top + rowPx - window.innerHeight });
     // Not keyed on rowPx: a new measurement must not move the page.
-  }, [cursor, visibleTab]);
+  }, [cursor, cursorKey, visibleTab]);
   useLayoutEffect(() => {
     if (!cursorScrollPending.current) return;
     const row = document.querySelector('[data-tracker-cursor="true"]');
@@ -632,7 +704,7 @@ export function PipelineView({
   }, [span.start, span.end]);
 
   return (
-    <PageFrame>
+    <PageFrame width="wide">
       <div className="flex items-end justify-between gap-4">
         <div>
           <h1 className="font-display text-2xl tracking-tight text-landing">Pipeline</h1>
@@ -745,14 +817,14 @@ export function PipelineView({
       </div>
 
       {/* tabs */}
-      <div className="mt-6 flex flex-wrap gap-1 border-b border-border">
+      <div className="mt-6 flex min-w-0 flex-nowrap gap-1 overflow-x-auto overflow-y-hidden border-b border-border">
         {PIPELINE_TABS.map((t) => {
           const count =
             t === "INBOX"
               ? inboxCount
               : t === "ALL"
                 ? visibleApplications.length
-                : visibleApplications.filter((r) => rowOnPipelineTab(r.status, t)).length;
+                : (tabCounts.get(t) ?? 0);
           if (t === "OTHER" && count === 0 && visibleTab !== "OTHER") return null;
           return (
             <button
@@ -764,7 +836,7 @@ export function PipelineView({
               className={cn(
                 // gap-1, not a whitespace text node: flex containers drop
                 // whitespace-only anonymous items, which rendered "INBOX0".
-                "-mb-px inline-flex items-center justify-center gap-1 border-b-2 px-3 py-2 text-xs font-medium transition-colors max-sm:min-h-[44px]",
+                "-mb-px inline-flex shrink-0 items-center justify-center gap-1 border-b-2 px-3 py-2 text-xs font-medium transition-colors max-sm:min-h-[44px]",
                 visibleTab === t
                   ? "border-brand text-foreground"
                   : "border-transparent text-muted hover:text-foreground",
@@ -892,7 +964,7 @@ export function PipelineView({
               {inboxFitError && (
                 <p role="alert" className="mt-2 whitespace-pre-wrap text-xs text-red-500">{inboxFitError}</p>
               )}
-              <InboxTriage inbox={inbox} />
+              <InboxTriage inbox={inbox} ages={inboxAges} />
               {inbox.length === 0 && <InboxEmpty tracked={visibleApplications.length} />}
             </>
           )}
@@ -904,7 +976,11 @@ export function PipelineView({
            of being silently cut off. min-w keeps the columns readable rather
            than letting w-full crush them on a phone. */
         <div className="mt-4 overflow-x-auto rounded-2xl border border-border">
-          <table aria-label="Tracked applications" aria-rowcount={filtered.length + 1} className="w-full min-w-[44rem] text-sm">
+          <table
+            aria-label="Tracked applications"
+            aria-rowcount={filtered.length + 1}
+            className="w-full min-w-[44rem] text-sm min-[1440px]:table-fixed min-[1440px]:[&_th:nth-child(1)]:w-11 min-[1440px]:[&_th:nth-child(2)]:w-[4.5rem] min-[1440px]:[&_th:nth-child(3)]:w-[26%] min-[1440px]:[&_th:nth-child(4)]:w-[28%] min-[1440px]:[&_th:nth-child(5)]:w-[5.5rem] min-[1440px]:[&_th:nth-child(6)]:w-[14rem] min-[1440px]:[&_th:nth-child(7)]:w-[6.75rem] min-[1440px]:[&_th:nth-child(8)]:w-[6.75rem] min-[1440px]:[&_th:nth-child(9)]:w-[4.75rem]"
+          >
             <thead className="bg-surface/60 text-left text-xs uppercase tracking-wide text-faint">
               <tr aria-rowindex={1}>
                 <th className="w-8 px-3 py-2.5">
@@ -921,7 +997,7 @@ export function PipelineView({
                     aria-sort={sort.key === k ? (sort.dir === 1 ? "ascending" : "descending") : "none"}
                     className={cn(
                       "whitespace-nowrap px-4 py-2.5 font-medium",
-                      k === "date" && "hidden lg:table-cell",
+                      (k === "date" || k === "applied") && "hidden lg:table-cell",
                     )}
                   >
                     <button
@@ -929,7 +1005,7 @@ export function PipelineView({
                       className="inline-flex cursor-pointer select-none items-center gap-1 uppercase tracking-wide hover:text-foreground"
                       onClick={() => setParams({ sort: k, dir: sort.key === k ? sort.dir * -1 : -1 })}
                     >
-                      {k}
+                      {COLUMN_LABELS[k] ?? k}
                       <ChevronsUpDown aria-hidden="true" className="size-3" />
                     </button>
                   </th>
@@ -1066,14 +1142,14 @@ const TrackerRow = memo(function TrackerRow({
         </Link>
       </td>
       <td className="px-4 py-3 font-medium">
-        <Link href={detailHref} onPointerDown={arm} onClick={open} className="flex items-center gap-2.5 transition-colors group-hover:text-brand-text">
+        <Link href={detailHref} onPointerDown={arm} onClick={open} className="flex items-center gap-2.5 min-w-0 transition-colors group-hover:text-brand-text min-[1440px]:w-full">
           <CompanyLogo name={company.logoName} size={20} />
-          <span className="block max-w-64 truncate" title={company.label}>{company.label}</span>
+          <span className="block max-w-64 truncate min-[1440px]:min-w-0 min-[1440px]:flex-1 min-[1440px]:max-w-none" title={company.label}>{company.label}</span>
         </Link>
       </td>
-      <td className="px-4 py-3 text-muted">
-        <div className="flex items-center gap-2">
-          <Link href={detailHref} tabIndex={-1} onPointerDown={arm} onClick={open} className="block max-w-72 truncate" title={r.role}>{r.role}</Link>
+      <td className="min-w-0 px-4 py-3 text-muted min-[1440px]:overflow-hidden">
+        <div className="flex min-w-0 items-center gap-2">
+          <Link href={detailHref} tabIndex={-1} onPointerDown={arm} onClick={open} className="block max-w-72 truncate min-[1440px]:min-w-[8rem] min-[1440px]:flex-1 min-[1440px]:max-w-none" title={r.role}>{r.role}</Link>
           {r.closesAt ? (
             <span className="whitespace-nowrap text-faint tabular-nums">Closes {r.closesAt}</span>
           ) : null}
@@ -1083,10 +1159,10 @@ const TrackerRow = memo(function TrackerRow({
               target="_blank"
               rel="noreferrer"
               title={posting}
-              className="inline-flex shrink-0 items-center gap-1 text-xs text-brand-text hover:underline"
+              className="inline-flex max-[1439px]:shrink-0 items-center gap-1 text-xs text-brand-text hover:underline min-[1440px]:max-w-[40%] min-[1440px]:min-w-0 min-[1440px]:overflow-hidden"
             >
-              {postingLabel(posting)}
-              <ExternalLink className="size-3" />
+              <span className="min-[1440px]:min-w-0 min-[1440px]:truncate">{postingLabel(posting)}</span>
+              <ExternalLink className="size-3 shrink-0" />
             </a>
           )}
         </div>
@@ -1106,6 +1182,7 @@ const TrackerRow = memo(function TrackerRow({
         />
       </td>
       <td className="hidden whitespace-nowrap px-4 py-3 text-faint tabular-nums lg:table-cell">{r.date}</td>
+      <td className="hidden whitespace-nowrap px-4 py-3 text-faint tabular-nums lg:table-cell">{r.appliedDate || "—"}</td>
       <td className="whitespace-nowrap px-4 py-3">
         {hasCv ? (
           <a

@@ -1,11 +1,12 @@
 import { Suspense } from "react";
-import { pdfReadyForReport, pipelineSummary, readTrackerShape, withCloseDates, type InboxJob } from "@/lib/career-ops";
+import { pdfReadyReportNumbers, pipelineSummary, readInboxAges, readTrackerShape, withAppliedDates, withCloseDates, type InboxJob } from "@/lib/career-ops";
 import { reportNumberFromCell } from "@/lib/apply/cv-selection.mjs";
 import { pendingInbox } from "@/lib/inbox-pending.mjs";
 import { PipelineView } from "@/components/pipeline-view";
 import { pipelineTab } from "@/lib/pipeline-navigation.mjs";
 import { scorePosting } from "@/lib/core/inbox-rank.mjs";
 import { applyInboxFit, loadFitTargets } from "@/lib/inbox-fit-profile.mjs";
+import { localDay } from "@/lib/home/awaiting.mjs";
 
 export const dynamic = "force-dynamic"; // always read fresh local files
 
@@ -15,7 +16,7 @@ export default async function PipelinePage({ searchParams }: { searchParams: Pro
   const { tab } = await searchParams;
   const onInbox = pipelineTab(tab) === "INBOX";
   const summary = pipelineSummary();
-  const applications = await withCloseDates(summary.applications);
+  const applications = await withAppliedDates(await withCloseDates(summary.applications));
   const { inbox } = summary;
   const pending = pendingInbox(inbox);
   const fitted = onInbox ? withInboxFit(pending) : null;
@@ -25,20 +26,23 @@ export default async function PipelinePage({ searchParams }: { searchParams: Pro
   // Rows are keyed the way /api/cv-pdf?application= resolves them: through the
   // report cell, so a row with no resolvable report never gets a dead link.
   // Skipped on the inbox tab, which has no table.
-  const cvRows = onInbox
-    ? []
-    : (
-        await Promise.all(
-          applications.map(async (a) => {
-            const report = reportNumberFromCell(a.report);
-            return report && (await pdfReadyForReport(String(report))) ? a.n : null;
-          }),
-        )
-      ).filter((n): n is string => n !== null);
+  // One manifest read for the whole table, not one per row (#6974: per-row
+  // lookups took 8 s on a 5,000-row tracker).
+  const cvRows: string[] = [];
+  if (!onInbox) {
+    const rowReports = applications.flatMap((a) => {
+      const report = reportNumberFromCell(a.report);
+      return report !== null && report > 0 ? [{ n: a.n, report }] : [];
+    });
+    const ready = await pdfReadyReportNumbers(new Set(rowReports.map((r) => r.report)));
+    for (const r of rowReports) if (ready.has(r.report)) cvRows.push(r.n);
+  }
+  const inboxAges = fitted ? await readInboxAges(fitted.jobs.map((job) => job.url), localDay()) : {};
   return (
     <Suspense>
       <PipelineView
         applications={applications}
+        inboxAges={inboxAges}
         inbox={fitted ? fitted.jobs : null}
         inboxCount={pending.length}
         inboxFitError={fitted?.error ?? null}

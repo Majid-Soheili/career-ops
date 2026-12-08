@@ -1,3 +1,5 @@
+import { standardKind } from "./cv-match.mjs";
+
 /** Return the report number referenced by a tracker report cell, e.g.
  *  "[010](../reports/010-decagon-2026-07-13.md)" -> 10. Requires the full
  *  inline-link form — the label AND its "(" destination opener, not just a
@@ -12,6 +14,10 @@ export function reportNumberFromCell(cell) {
 
 function untaggedArtifactKind(pdfPath) {
   const base = String(pdfPath ?? "").split(/[/\\]/).pop() ?? "";
+  // A standard name ({NNN}-{company}-{kind}-..., #6667) carries its kind as a
+  // token; the same single-token rule generate-pdf.mjs resolveArtifactKind uses.
+  const standard = standardKind(base.toLowerCase().replace(/\.overflow(-\d+)?(\.[^.]*)$/, "$2"));
+  if (standard) return standard;
   const name = base.toLowerCase().replace(/\.[^.]*$/, "");
   if (name.startsWith("cv-")) return "cv";
   if (/^cover([-_]|$)/.test(name) || /[-_]cover$/.test(name)) return "cover";
@@ -80,14 +86,39 @@ export function parsePdfManifestRows(indexText) {
  */
 export function pdfIndexEntryForReport(indexText, reportNumber, kind = "cv") {
   if (!Number.isInteger(reportNumber)) return { found: false, path: null, html: null };
+  const entry = pdfIndexEntriesByReport(indexText, kind).get(reportNumber);
+  return entry ? { found: true, ...entry } : { found: false, path: null, html: null };
+}
+
+/** Every report's entry in one pass: report number -> { path, html }, under
+ *  the same rule as pdfIndexEntryForReport (the first row of the wanted kind
+ *  wins; an empty path stays null). A list page that needs the answer for
+ *  every tracker row reads and parses the manifest once with this instead of
+ *  once per row. */
+export function pdfIndexEntriesByReport(indexText, kind = "cv") {
   const wanted = kind === "cover" ? "cover" : "cv";
-  const rows = parsePdfManifestRows(indexText);
-  for (const row of rows) {
-    if (!/^\d+$/.test(row.reportId) || Number(row.reportId) !== reportNumber) continue;
-    if (row.kind !== wanted) continue;
-    return { found: true, path: row.pdf || null, html: row.html || null };
+  const entries = new Map();
+  for (const row of parsePdfManifestRows(indexText)) {
+    if (!/^\d+$/.test(row.reportId) || row.kind !== wanted) continue;
+    const n = Number(row.reportId);
+    if (!entries.has(n)) entries.set(n, { path: row.pdf || null, html: row.html || null });
   }
-  return { found: false, path: null, html: null };
+  return entries;
+}
+
+/** The members of `reports` whose manifest entry has a path that
+ *  `isContained(path)` accepts. `entries` is pdfIndexEntriesByReport's map;
+ *  `isContained` is the caller's filesystem containment check, so this rule
+ *  stays testable without a filesystem. It is called only for requested
+ *  reports that have a path: a manifest row for a report that is not asked
+ *  about costs nothing. */
+export function readyReportNumbers(entries, reports, isContained) {
+  const ready = new Set();
+  for (const n of reports) {
+    const entry = entries.get(n);
+    if (entry?.path && isContained(entry.path)) ready.add(n);
+  }
+  return ready;
 }
 
 /** Resolve the exact PDF path recorded for a report in pdf-index.tsv. */

@@ -3,16 +3,16 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { Undo2 } from "lucide-react";
-import { evaluationGateForJob } from "@/lib/job-gate.mjs";
+import { evaluationNeedsReview } from "@/lib/job-gate.mjs";
 import { useJobs } from "@/components/jobs/job-store";
-import type { InboxJob } from "@/lib/career-ops";
+import type { AwaitingAge, InboxJob } from "@/lib/career-ops";
 import type { AtsSource } from "@/lib/explore";
 import { ATS_SOURCES } from "@/lib/explore";
 import { daysSince, seniorityFromTitle, sourceFromUrl, SENIORITY_ORDER, type Seniority } from "@/lib/inbox";
 import { LinkedInPaste } from "@/components/linkedin-paste";
 import { orderInbox } from "@/lib/core/inbox-rank.mjs";
 import { cursorAfterRemoval, inboxCommand, moveCursor, selectionWithout, typingFromTarget } from "@/lib/inbox-keys.mjs";
-import { inboxScoreTarget, skippableJobs } from "@/lib/inbox-score-target.mjs";
+import { canScoreInboxJob, inboxScoreTarget, skippableJobs } from "@/lib/inbox-score-target.mjs";
 import { FacetChips } from "./facet-chips";
 import { TriageRow, type RowScore } from "./triage-row";
 import { ShortlistTray, type ShortItem } from "./shortlist-tray";
@@ -21,18 +21,23 @@ import { estimateRunCost } from "@/lib/run-cost-estimate.mjs";
 import { createInboxSkipActions, queueInboxSkip, reportSkipRejections, restoreSkippedUrls } from "@/lib/inbox-skip-client.mjs";
 import { useEvaluationOptions } from "@/components/evaluation-options";
 import { CONFIG_KEY, subscribeConfig } from "@/lib/config-events.mjs";
+import { DEFAULT_INBOX_SORT, INBOX_SORT_STORAGE_KEY, readInboxSort, writeInboxSort } from "@/lib/inbox-sort-pref.mjs";
 
 const SHORTLIST_KEY = "career-ops:shortlist";
 const HIDDEN_KEY = "career-ops:hidden";
 const BATCH = 20;
+// Reading window.localStorage itself throws when storage is blocked.
+function browserStorage(): Storage | null {
+  try { return window.localStorage; } catch { return null; }
+}
 type UndoNotice = { label: string; fn: () => Promise<void>; busy?: boolean; error?: string };
 
 // The inbox as a TRIAGE surface: Abundance → Triage → Shortlist → Opt-in Score.
-// Default is the best 20 fits (never the full wall). Newest is a local toggle.
+// Default is the best 20 fits (never the full wall). Newest is a view toggle; "Make default" saves the choice per browser.
 // Free facets + Save/Skip narrow the list. Only "Score shortlist" spends tokens.
-export function InboxTriage({ inbox }: { inbox: InboxJob[] }) {
+export function InboxTriage({ inbox, ages = {} }: { inbox: InboxJob[]; ages?: Record<string, AwaitingAge> }) {
   const router = useRouter();
-  const { jobs, startJob } = useJobs();
+  const { jobs, ready: jobsReady, startJob } = useJobs();
   const { sections, setSections } = useEvaluationOptions();
   // Serialize skip/undo per URL so a fast Undo cannot lose the race to Skip.
   const skipChain = useRef(new Map<string, Promise<void>>());
@@ -46,7 +51,17 @@ export function InboxTriage({ inbox }: { inbox: InboxJob[] }) {
   const [locQ, setLocQ] = useState("");
   const [kw, setKw] = useState("");
   const [showAll, setShowAll] = useState(false);
-  const [sortMode, setSortMode] = useState<"fit" | "newest">("fit");
+  // Both start on the default so server and client render the same; the mount
+  // effect loads this browser's saved default. Picking a sort only changes the
+  // view; "Make default" is what saves it.
+  const [sortMode, setSortMode] = useState<"fit" | "newest">(DEFAULT_INBOX_SORT);
+  const [defaultSort, setDefaultSort] = useState<"fit" | "newest">(DEFAULT_INBOX_SORT);
+  const [defaultSaveFailed, setDefaultSaveFailed] = useState(false);
+  const makeSortDefault = () => {
+    // Storage unavailable: nothing is saved and the button stays, so it is not a silent no-op.
+    if (writeInboxSort(browserStorage(), sortMode)) { setDefaultSort(sortMode); setDefaultSaveFailed(false); }
+    else setDefaultSaveFailed(true);
+  };
 
   // persisted triage state + ephemeral selection/undo
   const [shortlist, setShortlist] = useState<ShortItem[]>([]);
@@ -60,6 +75,9 @@ export function InboxTriage({ inbox }: { inbox: InboxJob[] }) {
   const [loaded, setLoaded] = useState(false);
 
   useEffect(() => {
+    const saved = readInboxSort(browserStorage());
+    setSortMode(saved);
+    setDefaultSort(saved);
     try {
       const s = localStorage.getItem(SHORTLIST_KEY);
       if (s) setShortlist(JSON.parse(s));
@@ -75,6 +93,16 @@ export function InboxTriage({ inbox }: { inbox: InboxJob[] }) {
     }
     setLoaded(true);
     // First SSR inbox only — later refreshes prune via the inbox effect below.
+  }, []);
+  // Another tab saved a default: keep the pill honest. Only defaultSort follows;
+  // sortMode stays, so this tab's current view is not changed under the user.
+  useEffect(() => {
+    const onStorage = (event: StorageEvent) => {
+      if (event.key !== null && event.key !== INBOX_SORT_STORAGE_KEY) return;
+      setDefaultSort(readInboxSort(browserStorage()));
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
   }, []);
   useEffect(() => {
     function read() {
@@ -136,7 +164,7 @@ export function InboxTriage({ inbox }: { inbox: InboxJob[] }) {
     }
     const m = new Map<string, RowScore>();
     for (const [url, j] of best) {
-      m.set(url, { score: j.result?.score ?? null, tone: j.result?.tone ?? "muted", jobId: j.id, running: j.status === "running", reportN: j.reportN, needsReview: j.status === "gated" || Boolean(evaluationGateForJob(j)) });
+      m.set(url, { score: j.result?.score ?? null, tone: j.result?.tone ?? "muted", jobId: j.id, running: j.status === "running", reportN: j.reportN, needsReview: evaluationNeedsReview(j) });
     }
     return m;
   }, [jobs]);
@@ -221,7 +249,7 @@ export function InboxTriage({ inbox }: { inbox: InboxJob[] }) {
   };
 
   const save = (job: InboxJob) => {
-    if (isShortlisted(job.url)) return;
+    if (isShortlisted(job.url) || !canScoreInboxJob(scoreByUrl.get(job.url))) return;
     setShortlist((s) => [...s, { url: job.url, company: job.company, role: job.role }]);
   };
   const skip = (job: InboxJob) => {
@@ -267,7 +295,7 @@ export function InboxTriage({ inbox }: { inbox: InboxJob[] }) {
     });
   const saveSelected = () => {
     const add = enriched
-      .filter((e) => selected.has(e.job.url) && !isShortlisted(e.job.url))
+      .filter((e) => selected.has(e.job.url) && !isShortlisted(e.job.url) && canScoreInboxJob(scoreByUrl.get(e.job.url)))
       .map((e) => ({ url: e.job.url, company: e.job.company, role: e.job.role }));
     if (add.length) setShortlist((s) => [...s, ...add]);
     setSelected(new Set());
@@ -361,6 +389,7 @@ export function InboxTriage({ inbox }: { inbox: InboxJob[] }) {
       if (!row || inboxScoreTarget(current.scoreByUrl.get(row.job.url)).evaluated) return;
       event.preventDefault();
       if (command === "save") {
+        if (!canScoreInboxJob(current.scoreByUrl.get(row.job.url))) return;
         current.save(row.job);
         setCursor(moveCursor(index, current.visible.length, 1));
         return;
@@ -374,17 +403,21 @@ export function InboxTriage({ inbox }: { inbox: InboxJob[] }) {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
+  const scoreable = jobsReady ? shortlist.filter((item) => canScoreInboxJob(scoreByUrl.get(item.url))) : [];
+  const reviewCount = shortlist.filter((item) => scoreByUrl.get(item.url)?.needsReview).length;
   const estimate = useMemo(() => {
-    if (shortlist.length === 0) return {};
-    return estimateRunCost(jobs, "evaluate", shortlist.length, sections);
-  }, [jobs, shortlist.length, sections]);
+    if (scoreable.length === 0) return {};
+    return estimateRunCost(jobs, "evaluate", scoreable.length, sections);
+  }, [jobs, scoreable.length, sections]);
 
   const scoreShortlist = () => {
+    if (scoreable.length === 0) return;
     const batchId = `shortlist-${Date.now()}`;
-    for (const it of shortlist) {
+    for (const it of scoreable) {
       startJob({ title: `Score · ${it.company}`, subtitle: it.role, kind: "evaluate", input: it.url, page: "/pipeline", batchId, evaluationSections: sections });
     }
-    setShortlist([]); // sent — the rows flip to Scoring… → badge via scoreByUrl
+    const sent = new Set(scoreable.map((item) => item.url));
+    setShortlist((items) => items.filter((item) => !sent.has(item.url)));
   };
 
   return (
@@ -399,8 +432,18 @@ export function InboxTriage({ inbox }: { inbox: InboxJob[] }) {
         </p>
         <div className="flex items-center gap-3">
           <div role="group" aria-label="Sort inbox" className="flex items-center gap-2 text-xs">
-            <button type="button" aria-pressed={sortMode === "fit"} onClick={() => setSortMode("fit")} className={cn("inline-flex items-center hover:text-foreground max-sm:min-h-[44px] max-sm:min-w-[44px] max-sm:justify-center", sortMode === "fit" ? "font-medium text-foreground" : "text-faint")}>Best fit</button>
-            <button type="button" aria-pressed={sortMode === "newest"} onClick={() => setSortMode("newest")} className={cn("inline-flex items-center hover:text-foreground max-sm:min-h-[44px] max-sm:min-w-[44px] max-sm:justify-center", sortMode === "newest" ? "font-medium text-foreground" : "text-faint")}>Newest</button>
+            <button type="button" aria-pressed={sortMode === "fit"} onClick={() => { setSortMode("fit"); setDefaultSaveFailed(false); }} className={cn("inline-flex items-center hover:text-foreground max-sm:min-h-[44px] max-sm:min-w-[44px] max-sm:justify-center", sortMode === "fit" ? "font-medium text-foreground" : "text-faint")}>Best fit</button>
+            <button type="button" aria-pressed={sortMode === "newest"} onClick={() => { setSortMode("newest"); setDefaultSaveFailed(false); }} className={cn("inline-flex items-center hover:text-foreground max-sm:min-h-[44px] max-sm:min-w-[44px] max-sm:justify-center", sortMode === "newest" ? "font-medium text-foreground" : "text-faint")}>Newest</button>
+            <span aria-hidden="true" className="text-border">|</span>
+            <button
+              type="button"
+              disabled={sortMode === defaultSort}
+              onClick={makeSortDefault}
+              className="inline-flex items-center rounded-full border border-border px-2.5 py-0.5 text-faint hover:text-foreground disabled:border-transparent disabled:text-brand-text max-sm:min-h-[44px] max-sm:justify-center"
+            >
+              {sortMode === defaultSort ? "✓ Default" : "Make default"}
+            </button>
+            {defaultSaveFailed && <span role="status" className="text-red-700 dark:text-red-400">Can’t save in this browser</span>}
           </div>
           {hiddenCount > 0 && (
             <button type="button" onClick={() => void restoreHidden()} disabled={restoring} aria-busy={restoring} className="text-xs text-faint transition-colors hover:text-foreground disabled:opacity-50 max-sm:min-h-[44px]">
@@ -438,6 +481,7 @@ export function InboxTriage({ inbox }: { inbox: InboxJob[] }) {
               age={e.age}
               reason={e.fit?.reason ?? ""}
               scored={scoreByUrl.get(e.job.url)}
+              postingAge={ages[e.job.url]}
               selected={selected.has(e.job.url)}
               shortlisted={isShortlisted(e.job.url)}
               onToggleSelect={() => toggleSelect(e.job.url)}
@@ -509,6 +553,8 @@ export function InboxTriage({ inbox }: { inbox: InboxJob[] }) {
 
       <ShortlistTray
         items={shortlist}
+        scoreCount={scoreable.length}
+        reviewCount={reviewCount}
         sections={sections}
         onSectionsChange={setSections}
         estimate={estimate}
